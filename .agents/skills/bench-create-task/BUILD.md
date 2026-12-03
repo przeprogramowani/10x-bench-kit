@@ -67,6 +67,20 @@ Take the install and test commands from the repo at the pin
 all guards share one workspace, so leftover test files would leak into
 the next guard. List this guard **last** in `evaluation[]`.
 
+Skipping install scripts (`npm ci --ignore-scripts`, to save time and
+memory) is safe only when the tests need nothing they build. In a
+monorepo whose root `postinstall` builds workspace packages (a
+`lib/` the tests import), run the repo's own `npm run postinstall`
+after the install: it is what that pin really does, and it changes
+between pins. Symptom of a missing build: `Cannot find module
+'@scope/pkg/lib/…'` on the pin, a red for the wrong reason.
+
+Toolchains and services (a language runtime, a database) come from
+the instance's `environment/Dockerfile` (bench-status, ENVIRONMENT.md),
+never from the guard. A guard that needs a service calls its start
+script (e.g. `bench-postgres-start`) first; checkout-level setup the
+build needs (a generated `go.work`) goes in the task's `prepare`.
+
 ### 3. Repo guards
 
 Reuse what `evaluation-pool/static/` already has for this base repo
