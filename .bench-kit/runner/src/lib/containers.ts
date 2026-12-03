@@ -127,6 +127,13 @@ export function depsCacheArgs(enabled: boolean): string[] {
     "UV_CACHE_DIR=/bench/deps-cache/uv",
     "-e",
     "PLAYWRIGHT_BROWSERS_PATH=/bench/deps-cache/ms-playwright",
+    // Go: moduły i cache kompilacji (adresowany treścią, bezpieczny przy
+    // współbieżności) — ciężkie pakiety testów nie kompilują się od zera
+    // w każdej ocenie, a log guarda nie tonie w `go: downloading`.
+    "-e",
+    "GOMODCACHE=/bench/deps-cache/go-mod",
+    "-e",
+    "GOCACHE=/bench/deps-cache/go-build",
     "-e",
     "XDG_CACHE_HOME=/bench/deps-cache/xdg",
   ];
