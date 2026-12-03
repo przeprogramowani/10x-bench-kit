@@ -128,6 +128,11 @@ Gaps:
 - **Shallow clone** (`git -C .repos/<name> rev-parse
   --is-shallow-repository` → `true`, older init or `--shallow`):
   `git -C .repos/<name> fetch --unshallow` — PR mining reads history.
+- **Toolchain beyond Node** (Go, Python, Java… — `go.mod`,
+  `pyproject.toml` and the like in the clone): the trials need it in
+  the image, never on this machine. Draft `environment/Dockerfile`
+  per ENVIRONMENT.md (versions from the repo's CI) and warm it in the
+  background. JS/TS-only repo: nothing to do.
 
 ### 3. Models and judge — confirm once
 

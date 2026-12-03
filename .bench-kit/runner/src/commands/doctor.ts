@@ -25,7 +25,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { findInstanceRoot, loadConfig } from "../lib/instance.ts";
 import type { BenchConfig } from "../schemas/config.ts";
-import { baseImageTag, engineMemoryBytes, ensureBaseImage, sh } from "../lib/containers.ts";
+import { baseImageTag, engineMemoryBytes, ensureBaseImage, environmentDockerfile, sh } from "../lib/containers.ts";
 import { gitAuthArgs } from "../lib/git-auth.ts";
 import { requiredKeysFor } from "../lib/harness.ts";
 
@@ -316,7 +316,7 @@ export async function doctorCommand(args: string[]): Promise<number> {
     const image = baseImageTag(root);
     checks.push(
       sh(alive, ["image", "inspect", image], { timeout: 30_000 }).status === 0
-        ? { name: "obraz bazowy", status: "OK", detail: image }
+        ? { name: "obraz bazowy", status: "OK", detail: environmentDockerfile(root) ? `${image} (+ environment/)` : image }
         : {
             name: "obraz bazowy",
             status: "WARN",
@@ -338,7 +338,9 @@ export async function doctorCommand(args: string[]): Promise<number> {
           name: "obraz bazowy",
           status: "BRAK",
           detail: (err instanceof Error ? err.message : String(err)).split("\n")[0] ?? "budowa nie powiodła się",
-          fix: "sprawdź sieć i miejsce na dysku silnika; pełny log: `<engine> build .bench-kit/docker`",
+          fix: environmentDockerfile(root)
+            ? "sprawdź environment/Dockerfile, sieć i miejsce na dysku silnika; pełny log: `<engine> build --build-arg BENCH_BASE=<obraz kitu> environment`"
+            : "sprawdź sieć i miejsce na dysku silnika; pełny log: `<engine> build .bench-kit/docker`",
         });
       }
     }
