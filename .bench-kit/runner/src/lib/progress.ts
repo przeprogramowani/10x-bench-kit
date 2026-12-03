@@ -91,6 +91,41 @@ export function stopAgentArgs(container: string): string[] {
  * Puls z kontenera → progress.json z kosztem wycenionym jak po próbie.
  * null, gdy pulsu jeszcze nie ma (pierwsze ~20 s próby).
  */
+/**
+ * Watchdog zawieszenia harnessu. Odcisk aktywności z pulsu (bajty logu
+ * agenta, liczba zdarzeń, suma tokenów — z sesjami podagentów) stoi
+ * w miejscu przez STALL_S przy ŚWIEŻYM pulsie = harness wisi (zawieszony
+ * podagent, strumień providera bez końca). Komenda agenta nie tłumaczy
+ * takiej ciszy: narzędzia powłoki harnessów mają własny limit ≤ 10 min.
+ * Próba nic wtedy nie mówi o modelu — dalsze czekanie do timeoutu
+ * zapisałoby pusty diff jako jego porażkę.
+ */
+export const STALL_S = 900;
+
+export interface StallWatch {
+  fingerprint: string | null;
+  changedAt: number;
+}
+
+export function newStallWatch(now = Date.now()): StallWatch {
+  return { fingerprint: null, changedAt: now };
+}
+
+/** Sekundy bez zmiany aktywności przy świeżym pulsie; null = brak pulsu / puls nieświeży. */
+export function stallSeconds(watch: StallWatch, beat: Record<string, unknown> | null, now = Date.now()): number | null {
+  if (!beat || typeof beat.at !== "string") return null;
+  const beatAge = (now - Date.parse(beat.at)) / 1000;
+  if (!Number.isFinite(beatAge) || beatAge > 120) return null;
+  const tokens = beat.tokens && typeof beat.tokens === "object" ? Object.values(beat.tokens as Record<string, unknown>).reduce<number>((a, v) => a + (typeof v === "number" ? v : 0), 0) : 0;
+  const fingerprint = `${String(beat.log_bytes ?? "")}|${String(beat.events ?? "")}|${tokens}`;
+  if (fingerprint !== watch.fingerprint) {
+    watch.fingerprint = fingerprint;
+    watch.changedAt = now;
+    return 0;
+  }
+  return (now - watch.changedAt) / 1000;
+}
+
 export function refreshProgress(trialDir: string, spec: HarnessModel, price: ResolvedPrice | null): Progress | null {
   const beat = readJsonFile<Record<string, unknown>>(join(trialDir, HEARTBEAT_FILE));
   if (!beat) return null;

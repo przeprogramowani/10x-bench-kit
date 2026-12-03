@@ -145,7 +145,10 @@ export function depsCacheArgs(enabled: boolean): string[] {
  * mechanizm kontenera, zamiast cichego SIGKILL-a z jądra maszyny silnika.
  */
 export function resourceLimitArgs(memoryMb: number | null, pidsLimit: number | null): string[] {
-  const args: string[] = [];
+  // Bez zrzutów pamięci: proces zabity za limitem (Node OOM → abort)
+  // zostawiłby w workspace plik `core` rzędu GB, który wciągnięty do
+  // patch.diff wywraca jego zapis — próba traci zmiany agenta.
+  const args: string[] = ["--ulimit", "core=0"];
   if (memoryMb !== null) args.push("--memory", `${memoryMb}m`, "--memory-swap", `${memoryMb}m`);
   if (pidsLimit !== null) args.push("--pids-limit", String(pidsLimit));
   return args;
