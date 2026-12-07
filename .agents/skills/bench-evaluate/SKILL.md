@@ -41,6 +41,13 @@ preflight → scope + cost → bench run (background; status on demand) → hand
    asking for a bigger budget: the same command with `--trials 1`,
    then again with the target `--trials` — the top-up is then projected
    from the real cost of the first attempts.
+   A second gate checks the money at the provider: with OpenRouter
+   models or judge, `bench run` reads the key's remaining limit and the
+   account's credits and refuses (also exit 3) when the smaller one is
+   below the projection, since the run would die halfway on HTTP 402.
+   That refusal is the user's to fix (raise the key limit or top up);
+   never work around it with `--no-funds-check`. `bench doctor` shows
+   the same figure.
 2. **Preserved attempts are sacred.** Never delete anything under
    `attempts/`. Top-up is the default: existing trials count toward
    `--trials`. `--force` needs a stated reason.

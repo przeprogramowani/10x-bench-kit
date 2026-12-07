@@ -63,6 +63,8 @@ procedury (pliki obok SKILL.md) dopiero, gdy są potrzebne:
   projekcja go przekracza — kod 3; w trakcie liczy koszt zakończonych
   prób + koszt prób w toku z pulsu i po przekroczeniu przestaje zlecać
   oraz zatrzymuje próby w toku — zachowane z `stopped`, bez oceny);
+  przed startem sprawdza też środki u dostawcy — limit klucza
+  i kredyty konta OpenRouter — i odmawia, gdy są mniejsze niż projekcja;
   koszt faktyczny raportuje się po fakcie, a zgody człowieka wymaga
   tylko podnoszenie budżetu.
 - **Próba opłacona jest święta** — zachowane próby (`attempts/`,

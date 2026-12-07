@@ -28,6 +28,7 @@ import type { BenchConfig } from "../schemas/config.ts";
 import { baseImageTag, engineMemoryBytes, ensureBaseImage, environmentDockerfile, sh } from "../lib/containers.ts";
 import { gitAuthArgs } from "../lib/git-auth.ts";
 import { requiredKeysFor } from "../lib/harness.ts";
+import { describeFunds, openRouterFunds, usesOpenRouter } from "../lib/funds.ts";
 
 interface Options {
   root: string;
@@ -248,6 +249,20 @@ export async function doctorCommand(args: string[]): Promise<number> {
               fix: `wyeksportuj ${keys[0]} w env maszyny operatora (benchmark pracuje lokalnie — sekrety repo są potrzebne tylko workflowom publikacji)`,
             },
       );
+    }
+    // Środki OpenRouter: limit klucza i kredyty konta (wyczerpany limit = HTTP 402 w połowie biegu).
+    const routed = [config.judge.model, ...config.defaults.models];
+    if (usesOpenRouter(routed) && process.env.OPENROUTER_API_KEY) {
+      const funds = await openRouterFunds(process.env.OPENROUTER_API_KEY);
+      const exhausted = funds.available !== null && funds.available < 1;
+      checks.push({
+        name: "środki OpenRouter",
+        status: funds.available === null ? "WARN" : exhausted ? "BRAK" : "OK",
+        detail: funds.available === null ? `nieznane (${funds.notes.join("; ")})` : describeFunds(funds),
+        ...(exhausted
+          ? { fix: "podnieś limit klucza (openrouter.ai → Settings → Keys) albo doładuj konto — próby skończyłyby się na \"requires more credits\"" }
+          : {}),
+      });
     }
   } else if (presentKeys.length === 0) {
     checks.push({

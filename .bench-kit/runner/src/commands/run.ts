@@ -4,6 +4,7 @@
  *
  *   bench run [--tasks x,y] [--models a,b] [--trials n] [--parallel n]
  *             [--eval-parallel n] [--max-cost <usd>] [--no-evaluate] [--no-breaker]
+ *             [--no-funds-check]
  *             [--foreground] [--dry-run] [--engine docker|podman] [--root <dir>]
  *   bench run status [<id>] [--json] [--watch [--interval <s>]]
  *   bench run list
@@ -12,6 +13,9 @@
  * Start: plan i projekcja kosztu (`bench attempt --plan-out`), bramka
  * budżetu PRZED wydaniem pieniędzy (projekcja > budżet = odmowa), potem
  * supervisor odłączony od terminala — komenda wraca od razu z id biegu.
+ * Druga bramka: środki u dostawcy (lib/funds.ts — limit klucza i kredyty
+ * konta OpenRouter) mniejsze niż projekcja = odmowa (kod 3), bo bieg
+ * urwałby się w połowie na HTTP 402; `--no-funds-check` ją pomija.
  * `--dry-run` kończy na planie i projekcji: nic nie startuje, nic nie
  * kosztuje; kod 0, gdy bieg zmieściłby się w budżecie, 3, gdy nie.
  *
@@ -78,6 +82,7 @@ import {
   type RunStatus,
 } from "../lib/queue.ts";
 import type { PlanOut } from "./attempt.ts";
+import { fundsVerdict, openRouterFunds, usesOpenRouter, type FundsVerdict } from "../lib/funds.ts";
 
 const TICK_MS = 2_000;
 /** Pamięć maszyny silnika próbkujemy rzadziej niż tick — `stats` trwa sekundy. */
@@ -98,6 +103,7 @@ interface StartOptions {
   maxCost: number | null;
   evaluate: boolean;
   breaker: boolean;
+  fundsCheck: boolean;
   foreground: boolean;
   dryRun: boolean;
   engine: string | null;
@@ -106,7 +112,7 @@ interface StartOptions {
 
 const USAGE = [
   "usage: bench run [--tasks x,y] [--models a,b] [--trials n] [--parallel n] [--eval-parallel n]",
-  "                 [--max-cost <usd>] [--no-evaluate] [--no-breaker] [--foreground] [--dry-run]",
+  "                 [--max-cost <usd>] [--no-evaluate] [--no-breaker] [--no-funds-check] [--foreground] [--dry-run]",
   "                 [--engine docker|podman] [--root <dir>]",
   "       bench run status [<id>] [--json] [--watch [--interval <s>]] [--root <dir>]",
   "       bench run list [--root <dir>]",
@@ -129,6 +135,7 @@ function parseStart(args: string[]): StartOptions | null {
     maxCost: null,
     evaluate: true,
     breaker: true,
+    fundsCheck: true,
     foreground: false,
     dryRun: false,
     engine: null,
@@ -145,6 +152,7 @@ function parseStart(args: string[]): StartOptions | null {
     else if (arg === "--max-cost") opts.maxCost = Number(value());
     else if (arg === "--no-evaluate") opts.evaluate = false;
     else if (arg === "--no-breaker") opts.breaker = false;
+    else if (arg === "--no-funds-check") opts.fundsCheck = false;
     else if (arg === "--foreground") opts.foreground = true;
     else if (arg === "--dry-run") opts.dryRun = true;
     else if (arg === "--engine") opts.engine = value() ?? null;
@@ -212,8 +220,21 @@ async function start(root: string, opts: StartOptions): Promise<number> {
     console.error(budgetRefusal(plan));
     return 3;
   }
+  // Bramka środków u dostawcy: limit klucza / kredyty konta < projekcja = bieg urwany w połowie.
+  let funds: FundsVerdict | null = null;
+  const routed = [...new Set(plan.jobs.map((j) => j.model)), config.judge.model];
+  if (opts.fundsCheck && usesOpenRouter(routed) && process.env.OPENROUTER_API_KEY) {
+    funds = fundsVerdict(await openRouterFunds(process.env.OPENROUTER_API_KEY), plan.projected_usd);
+    if (funds.level === "refuse") {
+      rmSync(dir, { recursive: true, force: true });
+      console.error(`error: ${funds.message} — nic nie wystartowało`);
+      return 3;
+    }
+    if (funds.level === "warn") console.error(`uwaga: ${funds.message}`);
+  }
   if (opts.dryRun) {
     rmSync(dir, { recursive: true, force: true });
+    if (funds?.level === "ok") console.log(funds.message);
     console.log(
       `bench run --dry-run: ${plan.jobs.length} prób(y), projekcja ~$${plan.projected_usd.toFixed(2)}` +
         (plan.budget_usd !== null ? ` / budżet $${plan.budget_usd} — mieści się w budżecie` : " (bez budżetu)") +
@@ -268,7 +289,7 @@ async function start(root: string, opts: StartOptions): Promise<number> {
     jobs,
   };
   writeRun(root, run);
-  appendEvent(root, id, { event: "created", jobs: jobs.length, projected_usd: plan.projected_usd, budget_usd: plan.budget_usd });
+  appendEvent(root, id, { event: "created", jobs: jobs.length, projected_usd: plan.projected_usd, budget_usd: plan.budget_usd, ...(funds ? { funds: funds.message } : {}) });
 
   if (opts.foreground) return supervise(root, id);
   launchSupervisor(root, id);
