@@ -474,6 +474,66 @@ function overallHtml() {
     "</tbody></table></div></section>";
 }
 
+// JAKOŚĆ I CENA — pole opcjonalne (DATA.quality), podaje je bench-analysis.
+// Skuteczność mówi, czy praca przechodzi; gdy przechodzi u kilku modeli,
+// różnicuje je to, jak jest zbudowana (ocena sędziego zaliczonych prób, blok
+// jakości rubryki, rozmiar zmian wobec referencji) i ile kosztuje.
+const QUALITY_LABEL = {
+  "scope-discipline": "Zakres",
+  "convention-fit": "Konwencje repo",
+  "diff-economy": "Oszczędność zmian",
+  "tests-for-change": "Testy zmiany",
+};
+function qualityHtml(q) {
+  if (!q || !q.models || !q.models.length) return "";
+  const d = q.decision || {};
+  const ms = q.models;
+  const pct = v => (v === null || v === undefined) ? "—" : fmt.score(v);
+  const critCols = (q.criteria || []).filter(c => ms.some(m => m.criteria[c] && m.criteria[c].tasks > 0));
+  const verdict = d.pick
+    ? '<div class="verdict' + (d.provisional ? " weak" : "") + '"><div class="vlabel">Wniosek — skuteczność, potem jakość, potem cena</div>' +
+      '<div class="vpick">' + esc(short(d.pick)) + '</div>' +
+      '<div class="vprice">' + (d.provisional
+        ? "wybór tymczasowy po cenie: skuteczności i jakości tych modeli ten zbiór zadań nie rozróżnia"
+        : "rozstrzygnięte na osi: " + esc(d.decided_by || "")) + '</div>' +
+      (d.dropped && d.dropped.length ? '<div class="vwhy">Odpadły: ' + d.dropped.map(x => esc(short(x.model)) + " (" + esc(x.axis) + " wobec " + esc(short(x.vs)) + ", p=" + x.p.toFixed(3) + ")").join(", ") + '.</div>' : "") +
+      (d.note ? '<ul class="vcav"><li>' + esc(d.note) + "</li></ul>" : "") + "</div>"
+    : "";
+  const table = '<div class="card"><table><thead><tr><th>Model</th>' +
+    '<th class="num" ' + tipAttr("Na ilu zadaniach model ma choć jedną zaliczoną próbę. Jakość liczona jest tylko z tych prób — niezaliczone liczy już skuteczność.") + '>Zaliczone zadania <span class="q">?</span></th>' +
+    '<th class="num" ' + tipAttr("Średnia z zadań: ocena sędziego zaliczonych prób (0–1), z 95% przedziałem po zadaniach. Różnice mniejsze niż szum sędziego (" + q.judge_noise + ") to ta sama ocena.") + '>Jakość zaliczonych <span class="q">?</span></th>' +
+    critCols.map(c => '<th class="num" ' + tipAttr("Kryterium bloku jakości rubryki (" + c + "), średnia z zadań, których rubryka je ma.") + '>' + esc(QUALITY_LABEL[c] || c) + ' <span class="q">?</span></th>').join("") +
+    '<th class="num" ' + tipAttr("Mediana z zadań: linie kodu (bez testów) w diffie modelu ÷ linie kodu w zmianie referencyjnej, którą napisał człowiek. Poniżej 1 — zwięźlej niż referencja; mała liczba nie jest zaletą, jeśli zabrakło wymagania (patrz jakość).") + '>Rozmiar vs referencja <span class="q">?</span></th>' +
+    '<th class="num" ' + tipAttr("Suma plików kodu, które model zmienił, a referencja nie ruszała — sygnał wychodzenia poza zakres.") + '>Pliki poza referencją <span class="q">?</span></th>' +
+    '<th class="num" ' + tipAttr(TIPS.costPass + " Średnia z zadań z zaliczeniem.") + '>Koszt dobrego wyniku <span class="q">?</span></th>' +
+    '</tr></thead><tbody>' +
+    ms.map(m => '<tr><td class="model"><span class="swatch" style="background:' + colorOf(m.model) + '"></span>' + esc(short(m.model)) + '<span class="full">' + esc(m.model) + '</span></td>' +
+      '<td class="num">' + ofUnit(m.tasks_with_pass, m.tasks, "zadań") + '</td>' +
+      '<td class="num"><b>' + (m.judge_of_passes ? fmt.score(m.judge_of_passes.mean) + '</b><span class="thin"> ' + fmt.score(m.judge_of_passes.lo) + "–" + fmt.score(m.judge_of_passes.hi) + "</span>" : "—</b>") + '</td>' +
+      critCols.map(c => '<td class="num">' + pct(m.criteria[c].mean) + '<span class="thin"> (' + m.criteria[c].tasks + ")</span></td>").join("") +
+      '<td class="num">' + (m.size_vs_reference_median == null ? "—" : m.size_vs_reference_median.toFixed(2).replace(".", ",") + "×") + '</td>' +
+      '<td class="num">' + m.outside_reference_files + '</td>' +
+      '<td class="num"><b>' + (m.cost_per_pass_mean == null ? "brak" : fmt.cost(m.cost_per_pass_mean)) + '</b></td></tr>').join("") +
+    "</tbody></table>" +
+    '<p class="note">Pary zadanie po zadaniu (ocena zaliczonych prób, remis = różnica ≤ ' + q.judge_noise + ', szum ' + esc(q.judge_noise_source) + '): ' +
+    (q.paired || []).map(c => esc(short(c.a)) + " vs " + esc(short(c.b)) + ": " + c.a_wins + " lepiej / " + c.ties + " remis / " + c.b_wins + " gorzej" +
+      (c.resolved ? " — rozstrzygnięte" : " — nierozstrzygnięte") + " (p=" + c.sign_test_p.toFixed(2) + ")").join("; ") + ".</p></div>";
+  const below = (q.below_best || []).length
+    ? '<div class="card"><h3>Zaliczone, ale wyraźnie słabsze od najlepszego rozwiązania — błędy, których testy nie złapały</h3><ul class="qlist">' +
+      q.below_best.map(b => "<li><b>" + esc(short(b.model)) + "</b> · " + esc(b.task) + " · ocena " + fmt.score(b.judge) + " (najlepsza " + fmt.score(b.best) + ")" +
+        (b.lost.length ? "<br>" + b.lost.slice(0, 2).map(l => "<i>" + esc(l.criterion) + "</i> " + fmt.score(l.score) + (l.why ? ": " + esc(l.why) : "")).join("<br>") : "") + "</li>").join("") +
+      "</ul></div>"
+    : "";
+  const gaps = (q.rubric_gaps || []).length
+    ? '<p class="note">Rubryki ' + q.rubric_gaps.length + ' zadań nie mają pełnego bloku jakości (' + esc(q.criteria.join(", ")) +
+      ') — kolumny kryteriów liczą tylko zadania, które je mają (liczba w nawiasie). Pełne porównanie jakości daje rubryka z blokiem jakości (nowa wersja rubryki i re-ocena zachowanych prób).</p>'
+    : "";
+  return '<section class="task"><h2>Jakość i cena — gdy kilka modeli zalicza</h2>' +
+    '<p class="era-meta">Skuteczność mówi, czy praca przechodzi. Jakość mówi, jak jest zbudowana: ocena sędziego zaliczonych prób, ' +
+    'kryteria wspólne dla wszystkich zadań i rozmiar zmian wobec referencji. Model odpada tylko na rozstrzygniętej różnicy; ' +
+    'wśród nierozróżnialnych decyduje cena.</p>' + verdict + table + below + gaps + "</section>";
+}
+
 function eraMeta(stamps, runs) {
   // Era scoringowa może obejmować wiele wersji template'u (neutralne
   // release'y) — pokazujemy stempel, który faktycznie wyznacza erę.
@@ -524,8 +584,9 @@ function howToRead() {
     'czyli po „co najmniej tyle". Dzięki temu dwie próby na dwie udane nie udają pewności: ' +
     'lewy koniec jest wtedy dopiero w okolicy 0.34, a nie 1.00.</p>' +
     '<p><b>Kiedy cena decyduje.</b> Tylko między modelami, których przedziały mówią o zbliżonej ' +
-    'niezawodności. Wiersz „↕ tych modeli ta próba nie rozróżnia" znaczy, że różnicy nie da się ' +
-    'jeszcze rozstrzygnąć — właściwą reakcją jest dolanie prób, nie wybór tańszego.</p>' +
+    'niezawodności. Wiersz „↕ tych modeli ta próba nie rozróżnia" znaczy, że różnicy skuteczności nie da się ' +
+    'jeszcze rozstrzygnąć. Wtedy następna jest jakość zaliczonych rozwiązań (sekcja „Jakość i cena", ' +
+    'gdy raport ją zawiera), a dopiero przy nierozróżnialnej jakości — cena, jako wybór tymczasowy.</p>' +
     '<p><b>Czego ta strona nie wie.</b> „Koszt dobrego wyniku" zakłada, że odrzucenie nieudanej ' +
     'próby jest darmowe. Jeśli porażki modelu przechodzą lint, typy i testy, ich wyłapanie ' +
     'kosztuje czas człowieka, a tej pozycji nie ma w żadnej kolumnie.</p>' +
@@ -575,7 +636,7 @@ function render() {
     '<div class="tile"><div class="v">' + DATA.tasks.length + '</div><div class="l">zadań</div></div>' +
     '<div class="tile"><div class="v">' + models.length + '</div><div class="l">modeli</div></div>' +
     (lastRun ? '<div class="tile"><div class="v">' + fmt.cost(lastRun.total_cost_usd) + '</div><div class="l">koszt prób ostatniego runu</div></div>' : "") +
-    "</div>" + overallHtml();
+    "</div>" + overallHtml() + qualityHtml(DATA.quality);
   for (const task of DATA.tasks) {
     const current = task.eras.find(e => e.current);
     const history = task.eras.filter(e => !e.current);

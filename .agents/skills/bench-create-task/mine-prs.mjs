@@ -105,7 +105,8 @@ const gitBuf = (...a) => runGit(a);
 // Sondy (cat-file -e, grep) kończą się kodem ≠ 0 z założenia — bez stderr.
 const tryGit = (...a) => {
   try {
-    return runGit(a, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    // Sonda nie może zawiesić skanu: po 2 min traktujemy ją jak "brak wyniku".
+    return runGit(a, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 120_000 });
   } catch {
     return null;
   }
@@ -770,10 +771,13 @@ function shapeFlags(c, testFiles, srcFiles) {
         .flatMap((f) => f.lines.filter((l) => l.added).flatMap((l) => literals(l.code)))
         .flatMap((t) => t.split(/\$\{[^}]*\}|\{\{?[^}]*\}?\}|%[sdif]/))
         .map((t) => t.trim())
-        .filter((t) => t.length >= 4 && /\p{L}/u.test(t)),
+        // Wzorzec z nową linią `git grep -F` dzieli na kilka, w tym pusty —
+        // a `-o` z pustym wzorcem nie robi postępu (zawieszony emit).
+        .filter((t) => t.length >= 4 && /\p{L}/u.test(t) && !/[\r\n]/.test(t)),
     ),
   ];
-  if (introduced.length) {
+  // Bez plików źródłowych `--` bez ścieżek przeszukałby całe drzewo pinu.
+  if (introduced.length && c.src_files.length) {
     const atPin = new Set(
       (tryGit("grep", "-h", "-o", "-I", "-F", ...introduced.flatMap((t) => ["-e", t]), c.pin, "--", ...c.src_files) ?? "")
         .split("\n")

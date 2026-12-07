@@ -59,7 +59,7 @@ import { hashTaskDir, rubricVersionStamp } from "../lib/era.ts";
 import { judgeTrial, parseRubric, parseVerdict, type JudgeVerdict } from "../lib/judge.ts";
 import { buildEvalPlan } from "../lib/reference.ts";
 import { underlyingModel } from "../lib/harness.ts";
-import { depsCacheArgs, detectEngine, ensureBaseImage, containerFailureMessage, resourceLimitArgs, sh } from "../lib/containers.ts";
+import { depsCacheArgs, detectEngine, ensureBaseImage, containerFailureMessage, resourceLimitArgs, sh, toolchainOomIn } from "../lib/containers.ts";
 import { fileSha256, GUARD_STAMP_FILE, guardFingerprint, guardStampFreshness, type GuardStamp } from "../lib/guard-stamp.ts";
 import { imageExists, prepareTaskImage, sanitize } from "../lib/prepare.ts";
 import { EVALUATING_FILE, clearTransient, writeEvaluatingMarker } from "../lib/progress.ts";
@@ -222,7 +222,11 @@ function runChecksContainer(
     // kod sygnałowy nazywamy zamiast zgadywać.
     throw new Error(containerFailureMessage(result, memoryMb));
   }
-  const checks = JSON.parse(readFileSync(join(trialDir, "checks.json"), "utf8")) as Record<string, { score: number }>;
+  const checks = JSON.parse(readFileSync(join(trialDir, "checks.json"), "utf8")) as Record<string, { score: number; checks?: Array<{ name: string; exit: number; log_tail?: string }> }>;
+  // OOM kompilatora/instalacji w guardzie wyzerowałby miarę pracy z winy
+  // maszyny — ocena się nie liczy, próba czeka na powtórkę oceny.
+  const oom = toolchainOomIn(checks);
+  if (oom) throw new Error(oom);
   return new Map(refs.map((ref) => [ref, checks[ref]?.score ?? 0]));
 }
 

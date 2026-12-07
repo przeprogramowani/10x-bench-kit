@@ -25,9 +25,10 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { findInstanceRoot, loadConfig } from "../lib/instance.ts";
 import type { BenchConfig } from "../schemas/config.ts";
-import { baseImageTag, engineMemoryBytes, ensureBaseImage, sh } from "../lib/containers.ts";
+import { baseImageTag, engineMemoryBytes, ensureBaseImage, environmentDockerfile, sh } from "../lib/containers.ts";
 import { gitAuthArgs } from "../lib/git-auth.ts";
 import { requiredKeysFor } from "../lib/harness.ts";
+import { describeFunds, openRouterFunds, usesOpenRouter } from "../lib/funds.ts";
 
 interface Options {
   root: string;
@@ -249,6 +250,20 @@ export async function doctorCommand(args: string[]): Promise<number> {
             },
       );
     }
+    // Środki OpenRouter: limit klucza i kredyty konta (wyczerpany limit = HTTP 402 w połowie biegu).
+    const routed = [config.judge.model, ...config.defaults.models];
+    if (usesOpenRouter(routed) && process.env.OPENROUTER_API_KEY) {
+      const funds = await openRouterFunds(process.env.OPENROUTER_API_KEY);
+      const exhausted = funds.available !== null && funds.available < 1;
+      checks.push({
+        name: "środki OpenRouter",
+        status: funds.available === null ? "WARN" : exhausted ? "BRAK" : "OK",
+        detail: funds.available === null ? `nieznane (${funds.notes.join("; ")})` : describeFunds(funds),
+        ...(exhausted
+          ? { fix: "podnieś limit klucza (openrouter.ai → Settings → Keys) albo doładuj konto — próby skończyłyby się na \"requires more credits\"" }
+          : {}),
+      });
+    }
   } else if (presentKeys.length === 0) {
     checks.push({
       name: "klucze API",
@@ -316,7 +331,7 @@ export async function doctorCommand(args: string[]): Promise<number> {
     const image = baseImageTag(root);
     checks.push(
       sh(alive, ["image", "inspect", image], { timeout: 30_000 }).status === 0
-        ? { name: "obraz bazowy", status: "OK", detail: image }
+        ? { name: "obraz bazowy", status: "OK", detail: environmentDockerfile(root) ? `${image} (+ environment/)` : image }
         : {
             name: "obraz bazowy",
             status: "WARN",
@@ -338,7 +353,9 @@ export async function doctorCommand(args: string[]): Promise<number> {
           name: "obraz bazowy",
           status: "BRAK",
           detail: (err instanceof Error ? err.message : String(err)).split("\n")[0] ?? "budowa nie powiodła się",
-          fix: "sprawdź sieć i miejsce na dysku silnika; pełny log: `<engine> build .bench-kit/docker`",
+          fix: environmentDockerfile(root)
+            ? "sprawdź environment/Dockerfile, sieć i miejsce na dysku silnika; pełny log: `<engine> build --build-arg BENCH_BASE=<obraz kitu> environment`"
+            : "sprawdź sieć i miejsce na dysku silnika; pełny log: `<engine> build .bench-kit/docker`",
         });
       }
     }

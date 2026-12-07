@@ -75,6 +75,10 @@ import { imageExists, prepareTaskImage, sanitize, type PreparedTask } from "../l
 import {
   PROGRESS_INTERVAL_MS,
   STOP_GRACE_S,
+  STALL_S,
+  newStallWatch,
+  stallSeconds,
+  HEARTBEAT_FILE,
   clearTransient,
   containerName,
   readJsonFile,
@@ -174,9 +178,13 @@ function parseArgs(args: string[]): Options | null {
  * Przejściowa awaria providera (HTTP 5xx / rate limit) daje `agent exit 1`
  * po ~sekundzie i pustą próbę — sygnał jest w agent.log, więc podnosimy go
  * do attempt.json zamiast kazać triage'owi czytać logi.
+ *
+ * Także brak środków (HTTP 402, wyczerpany limit klucza OpenRouter —
+ * "This request requires more credits"): próba urywa się w połowie, a bez
+ * tego wzorca szła do oceny jako FAIL modelu z niedokończonym diffem.
  */
 const PROVIDER_ERROR_PATTERN =
-  /rate.?limit|overloaded|internal server error|bad gateway|service unavailable|(?:status(?: code)?|HTTP)[ :]*(?:429|5\d\d)\b/i;
+  /rate.?limit|overloaded|internal server error|bad gateway|service unavailable|requires more credits|insufficient (?:credits|funds|balance|quota)|payment required|exceeded your current quota|(?:status(?: code)?|HTTP)[ :]*(?:402|429|5\d\d)\b/i;
 
 function detectProviderError(
   trialDir: string,
@@ -913,10 +921,17 @@ export async function attemptCommand(args: string[]): Promise<number> {
         // Puls próby (heartbeat.json z kontenera) → progress.json z kosztem;
         // stop.json → SIGINT do agenta, po STOP_GRACE_S kill kontenera.
         let stopSentAt: number | null = null;
+        let stalledFor: number | null = null;
+        const stall = newStallWatch();
         const watch = setInterval(() => {
           try {
             refreshProgress(trialDir, harness, prices.get(model) ?? null);
-            const stop = readStopRequest(trialDir);
+            const idle = stallSeconds(stall, readJsonFile<Record<string, unknown>>(join(trialDir, HEARTBEAT_FILE)));
+            if (stalledFor === null && idle !== null && idle >= STALL_S) {
+              stalledFor = Math.round(idle);
+              console.error(`trial:  ${label} — harness bez aktywności od ${Math.round(idle / 60)} min (zawieszenie): zatrzymuję agenta`);
+            }
+            const stop = readStopRequest(trialDir) ?? (stalledFor !== null ? { reason: "zawieszenie harnessu" } : null);
             if (!stop) return;
             if (stopSentAt === null) {
               if (sh(engine, stopAgentArgs(container), { timeout: 30_000 }).status === 0) {
@@ -963,8 +978,15 @@ export async function attemptCommand(args: string[]): Promise<number> {
         // Awaria harnessu (lub kod ≠ 0 bez tokenów — także po awarii providera):
         // to nie jest wynik modelu, więc nie może trafić do oceny.
         harnessFailure = !infraFailure && !stopped ? detectHarnessFailure(trialDir, execution, harness) : null;
+        // Zawieszenie wykryte przez watchdog: awaria harnessu (retry 1×, potem
+        // infra_failure) — nie timeout modelu i nie kill zasobowy.
+        if (!stopped && stalledFor !== null) {
+          infraFailure = false;
+          providerError = false;
+          harnessFailure = `zawieszenie — brak aktywności harnessu (log, zdarzenia, tokeny) przez ${Math.round(stalledFor / 60)} min`;
+        }
         // Zatrzymana próba kończy się SIGINT-em (exit 130) — to nie kill zasobowy.
-        const signal = !infraFailure && !providerError && !stopped && execution && !execution.timed_out ? signalFromExit(execution.agent_exit) : null;
+        const signal = !infraFailure && !providerError && !stopped && stalledFor === null && execution && !execution.timed_out ? signalFromExit(execution.agent_exit) : null;
         if (stopped) {
           stoppedCount++;
           console.error(

@@ -13,7 +13,7 @@ import { cpSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { containerFailureMessage, depsCacheArgs, must, removeTree, resourceLimitArgs, sh } from "./containers.ts";
+import { containerFailureMessage, depsCacheArgs, must, removeTree, resourceLimitArgs, sh, toolchainOomIn } from "./containers.ts";
 import { fetchPin } from "./pin-source.ts";
 import { readYamlFile } from "./instance.ts";
 import { CheckFileSchema } from "../schemas/check.ts";
@@ -171,7 +171,10 @@ export function runAssertions(
     if (result.status !== 0 || !existsSync(join(outDir, "checks.json"))) {
       throw new Error(containerFailureMessage(result));
     }
-    return JSON.parse(readFileSync(join(outDir, "checks.json"), "utf8"));
+    const outcomes = JSON.parse(readFileSync(join(outDir, "checks.json"), "utf8")) as Record<string, AssertionOutcome>;
+    const oom = toolchainOomIn(outcomes);
+    if (oom) throw new Error(oom);
+    return outcomes;
   } finally {
     // checks.json pisze kontener — może nie należeć do użytkownika hosta.
     removeTree(outDir, { engine, image });
@@ -236,6 +239,10 @@ function runBatchIn(
     throw new Error(containerFailureMessage(result));
   }
   const raw = JSON.parse(readFileSync(batchPath, "utf8")) as Record<string, BatchEntry>;
+  for (const entry of Object.values(raw)) {
+    const oom = entry.outcomes ? toolchainOomIn(entry.outcomes) : null;
+    if (oom) throw new Error(oom);
+  }
   const results: Record<string, BatchEntry> = {};
   for (const [index, patch] of patches.entries()) {
     const entry = raw[order[index] as string];

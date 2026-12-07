@@ -20,9 +20,9 @@ procedury (pliki obok SKILL.md) dopiero, gdy są potrzebne:
 | Koncept | Skill | Przeznaczenie | Procedury |
 |---|---|---|---|
 | **status** — czy instancja jest gotowa | **bench-status** | Punkt wejścia: maszyna, klucze, repo bazowe, modele i sędzia, zielony `bench validate`, rozgrzanie obrazu bazowego w tle; gdy wszystko zielone — brief instancji (co testujemy, na jakich modelach, sędzia, budżet, wyniki); jeden kolejny krok. Bez zadania-demo — pierwszym dowodem toru kontenerów jest pierwsze prawdziwe zadanie | `SKILL.md` |
-| **create task** — co mierzymy | **bench-create-task** | Zadania z prawdziwej pracy firmy, w krótkiej rozmowie. Użytkownik wskazuje PR/commit → skill go znajduje i potwierdza; nie wskazuje nic → tani subagent (klasa Sonnet/Flash) przegląda ostatni kwartał historii i proponuje 3–5 kandydatów (bugfix, feature, refaktor), użytkownik wybiera wszystkie, część albo coś innego. Zmergowana zmiana z testami staje się zadaniem. Pin to rodzic zmiany, testy zmiany to ukryty guard fail-to-pass, a kod zmiany to referencja, której agent nie widzi. Zlecenia trafiają do `tasks/backlog.md` z decyzją i klasą; budowa jest statyczna (pliki zadania, rubryka, raport `reports/<zadanie>-build.md`, zielony `bench validate`) — bez kontenerów, sędziego i prób | `MINING.md` + `mine-prs.mjs`, `BUILD.md` + `RUBRIC_AUTHORING.md` (subagent per zlecenie), `BACKLOG_TEMPLATE.md`, `REPORT_TEMPLATE.md` |
+| **create task** — co mierzymy | **bench-create-task** | Zadania z prawdziwej pracy firmy, w krótkiej rozmowie. Użytkownik wskazuje PR/commit → skill go znajduje i potwierdza; nie wskazuje nic → tani subagent (klasa Sonnet/Flash) przegląda ostatni kwartał historii i proponuje 3–5 kandydatów (bugfix, feature, refaktor), użytkownik wybiera wszystkie, część albo coś innego. Zmergowana zmiana z testami staje się zadaniem. Pin to rodzic zmiany, testy zmiany to ukryty guard fail-to-pass, a kod zmiany to referencja, której agent nie widzi. Zlecenia trafiają do `tasks/backlog.md` z decyzją i klasą; budowa jest statyczna (pliki zadania, rubryka z blokiem jakości o stałych nazwach kryteriów, raport `reports/<zadanie>-build.md`, zielony `bench validate`) — bez kontenerów, sędziego i prób | `MINING.md` + `mine-prs.mjs`, `BUILD.md` + `RUBRIC_AUTHORING.md` (subagent per zlecenie), `BACKLOG_TEMPLATE.md`, `REPORT_TEMPLATE.md` |
 | **evaluate** — uruchamiamy i oceniamy modele | **bench-evaluate** | Dowód nowych zadań na pinie (`bench validate --assert`) przed pierwszą próbą, bieg macierzy modele × zadania × próby przez `bench run` (supervisor w tle, proces na próbę, ocena `bench evaluate` — guardy + sędzia API na diffie — zaraz po każdej próbie, budżet i postęp na żywo; agent nie blokuje tury), zachowane próby z top-upem, przekazanie z planem commitów; nowy model mierzony na tych samych zadaniach co obecny | `SKILL.md` |
-| **analysis** — co z tego wynika | **bench-analysis** | Analiza wyników wspierana przez agenta, w rozmowie, kończona decyzją routingu: który model (i które CLI) dostaje którą klasę pracy, za ile za akceptowalny wynik, z jaką pewnością. Wszystko liczy `summarize.mjs` + `analytics.mjs`: pass rate z przedziałem, pass^k, klasa × model po ZADANIACH, porównania parowe (test znaków), rozdzielczość zbioru zadań | `EXPLAIN.md` (diagnoza zaskakującego wyniku z zachowanej próby) |
+| **analysis** — co z tego wynika | **bench-analysis** | Analiza wyników wspierana przez agenta, w rozmowie, kończona decyzją routingu: który model (i które CLI) dostaje którą klasę pracy, za ile za akceptowalny wynik, z jaką pewnością. Trzy osie po kolei: skuteczność, jakość zaliczonej pracy, cena. Wszystko liczy `summarize.mjs` + `analytics.mjs`: pass rate z przedziałem, pass^k, klasa × model po ZADANIACH, porównania parowe (test znaków) skuteczności i jakości (z progiem szumu sędziego), blok jakości rubryki, rozmiar zmian wobec referencji, błędy przeoczone przez testy, rozdzielczość zbioru zadań | `EXPLAIN.md` (diagnoza zaskakującego wyniku z zachowanej próby) |
 
 ## Zasady nadrzędne (obowiązują zawsze, szczegóły w skillach)
 
@@ -63,6 +63,8 @@ procedury (pliki obok SKILL.md) dopiero, gdy są potrzebne:
   projekcja go przekracza — kod 3; w trakcie liczy koszt zakończonych
   prób + koszt prób w toku z pulsu i po przekroczeniu przestaje zlecać
   oraz zatrzymuje próby w toku — zachowane z `stopped`, bez oceny);
+  przed startem sprawdza też środki u dostawcy — limit klucza
+  i kredyty konta OpenRouter — i odmawia, gdy są mniejsze niż projekcja;
   koszt faktyczny raportuje się po fakcie, a zgody człowieka wymaga
   tylko podnoszenie budżetu.
 - **Próba opłacona jest święta** — zachowane próby (`attempts/`,
@@ -74,7 +76,11 @@ procedury (pliki obok SKILL.md) dopiero, gdy są potrzebne:
   supervisora w tle i od razu wraca z id biegu; stan kolejki żyje
   w `attempts/.runs/<id>/`, każda próba to osobny proces `bench attempt`
   (crash jednego kończy tę próbę, nie bieg), a martwego supervisora
-  zastępuje `bench run resume <id>`, odtwarzając stan z dysku. Agent
+  zastępuje `bench run resume <id>`, odtwarzając stan z dysku.
+  Pierwsza awaria środowiska (infra, OOM, limit klucza, błąd oceny)
+  wyzwala bezpiecznik: bieg wstrzymuje zlecanie prób i ocen, zanim
+  zapłaci za kolejne porażki tej samej przyczyny; `bench run resume`
+  dopiero po naprawie. Agent
   odpowiada na "jak idzie?" z `bench run status --json`, nigdy nie
   trzyma tury otwartej. `bench attempt` zajmuje numer próby markerem
   `running.json` przed startem kontenera, więc kilka procesów (per

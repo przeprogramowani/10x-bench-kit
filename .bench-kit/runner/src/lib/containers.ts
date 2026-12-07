@@ -3,7 +3,8 @@
  * Używane przez run / evaluate / assert / validate --assert.
  */
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { basename, dirname, join, resolve } from "node:path";
 import { HARNESSES, harnessVersion, type HarnessName } from "./harness.ts";
 
@@ -126,6 +127,13 @@ export function depsCacheArgs(enabled: boolean): string[] {
     "UV_CACHE_DIR=/bench/deps-cache/uv",
     "-e",
     "PLAYWRIGHT_BROWSERS_PATH=/bench/deps-cache/ms-playwright",
+    // Go: moduły i cache kompilacji (adresowany treścią, bezpieczny przy
+    // współbieżności) — ciężkie pakiety testów nie kompilują się od zera
+    // w każdej ocenie, a log guarda nie tonie w `go: downloading`.
+    "-e",
+    "GOMODCACHE=/bench/deps-cache/go-mod",
+    "-e",
+    "GOCACHE=/bench/deps-cache/go-build",
     "-e",
     "XDG_CACHE_HOME=/bench/deps-cache/xdg",
   ];
@@ -137,7 +145,10 @@ export function depsCacheArgs(enabled: boolean): string[] {
  * mechanizm kontenera, zamiast cichego SIGKILL-a z jądra maszyny silnika.
  */
 export function resourceLimitArgs(memoryMb: number | null, pidsLimit: number | null): string[] {
-  const args: string[] = [];
+  // Bez zrzutów pamięci: proces zabity za limitem (Node OOM → abort)
+  // zostawiłby w workspace plik `core` rzędu GB, który wciągnięty do
+  // patch.diff wywraca jego zapis — próba traci zmiany agenta.
+  const args: string[] = ["--ulimit", "core=0"];
   if (memoryMb !== null) args.push("--memory", `${memoryMb}m`, "--memory-swap", `${memoryMb}m`);
   if (pidsLimit !== null) args.push("--pids-limit", String(pidsLimit));
   return args;
@@ -163,6 +174,37 @@ export function signalFromExit(exitCode: number): { signal: number; name: string
   if (exitCode <= 128 || exitCode > 128 + 64) return null;
   const signal = exitCode - 128;
   return { signal, name: SIGNAL_NAMES[signal] ?? `SIG${signal}`, likely_oom: signal === 9 };
+}
+
+/**
+ * OOM narzędzia budowania WEWNĄTRZ kontenera guarda: kontener kończy się
+ * normalnie (guard zwraca exit 1), ale padł kompilator/linker Go albo
+ * instalacja zależności, nie kod próby. Taki "czerwony" guard nie jest
+ * ani dowodem na pinie, ani porażką modelu — to awaria środowiska.
+ * Celowo wąsko: zabity proces TESTU może być winą próby (np. nieograniczona
+ * rekursja), więc go tu nie łapiemy.
+ */
+const TOOLCHAIN_OOM = [
+  /\/(compile|link|asm|cgo|vet)(\.exe)?: signal: killed/,
+  /\bKilled\b[^\n]*\b(npm|yarn|pnpm)\b[^\n]*\b(ci|install)\b/,
+  /\b(npm|yarn|pnpm)\b[^\n]*\b(ci|install)\b[^\n]*\b(exit|code) 137\b/,
+];
+
+/** Opis OOM narzędzia budowania w wynikach guardów (checks.json) albo null. */
+export function toolchainOomIn(outcomes: Record<string, { checks?: Array<{ name: string; exit: number; log_tail?: string }> } | undefined>): string | null {
+  for (const [ref, outcome] of Object.entries(outcomes)) {
+    for (const check of outcome?.checks ?? []) {
+      if (check.exit === 0) continue;
+      const line = (check.log_tail ?? "").split("\n").find((l) => TOOLCHAIN_OOM.some((re) => re.test(l)));
+      if (line) {
+        return (
+          `${ref} › ${check.name}: narzędzie budowania zabite w kontenerze (prawdopodobnie OOM) — awaria środowiska, nie wynik: ` +
+          `${line.trim().slice(0, 200)}; daj silnikowi więcej pamięci (\`bench doctor\`) albo zmniejsz równoległość i powtórz`
+        );
+      }
+    }
+  }
+  return null;
 }
 
 /**
@@ -199,21 +241,69 @@ export function engineMemoryBytes(engine: string): number | null {
   return result.status === 0 && Number.isFinite(bytes) && bytes > 0 ? bytes : null;
 }
 
-/**
- * Buduje (lub odświeża z cache) obraz bazowy z wszystkimi harnessami
- * (OpenCode, Claude Code, Codex CLI) w pinowanych wersjach i zwraca jego
- * tag. Wersje są w tagu, więc bump pinu jednego CLI daje nowy obraz,
- * a nie cichą podmianę narzędzia pod istniejącymi próbami.
- */
-/** Tag obrazu bazowego dla przypiętych wersji harnessów instancji. */
-export function baseImageTag(root: string): string {
+/** Tag obrazu kitu (harnessy w pinowanych wersjach), bez środowiska instancji. */
+function kitImageTag(root: string): string {
   const versions = Object.fromEntries(HARNESSES.map((h) => [h, harnessVersion(root, h)])) as Record<HarnessName, string>;
   return `bench-base:oc${versions.opencode}-cc${versions["claude-code"]}-cx${versions.codex}`;
 }
 
+/**
+ * Środowisko instancji — opcjonalny katalog `environment/` w korzeniu
+ * (strefa firmy) z Dockerfile'em obrazu pochodnego: toolchainy stacku
+ * firmy (Go, Python, JDK, przeglądarki…), których nie ma w obrazie kitu.
+ * Dockerfile zaczyna się od `ARG BENCH_BASE` + `FROM ${BENCH_BASE}`;
+ * runner podaje tam obraz kitu. Brak katalogu = zachowanie jak dotąd.
+ */
+export const ENVIRONMENT_DIR = "environment";
+
+/** Ścieżka Dockerfile'a środowiska instancji albo null, gdy go nie ma. */
+export function environmentDockerfile(root: string): string | null {
+  const file = join(root, ENVIRONMENT_DIR, "Dockerfile");
+  return existsSync(file) ? file : null;
+}
+
+/** Krótki SHA-256 katalogu environment/ (ścieżki + treści) — część tagu obrazu. */
+function environmentHash(root: string): string {
+  const dir = join(root, ENVIRONMENT_DIR);
+  const hash = createHash("sha256");
+  const walk = (d: string): string[] =>
+    readdirSync(d)
+      .sort()
+      .flatMap((name) => {
+        const full = join(d, name);
+        return statSync(full).isDirectory() ? walk(full) : [full];
+      });
+  for (const file of walk(dir)) {
+    hash.update(file.slice(dir.length + 1));
+    hash.update("\0");
+    hash.update(readFileSync(file));
+    hash.update("\0");
+  }
+  return hash.digest("hex").slice(0, 12);
+}
+
+/**
+ * Tag obrazu bazowego prób i oceny. Bez `environment/` to obraz kitu
+ * (wersje harnessów w tagu, więc bump pinu jednego CLI daje nowy obraz,
+ * a nie cichą podmianę narzędzia pod istniejącymi próbami). Ze
+ * środowiskiem: obraz pochodny, którego tag niesie też hash katalogu
+ * environment/ — zmiana toolchainu to nowy obraz, nie cicha podmiana.
+ */
+export function baseImageTag(root: string): string {
+  const kit = kitImageTag(root);
+  if (!environmentDockerfile(root)) return kit;
+  return `bench-env:${environmentHash(root)}-${kit.slice("bench-base:".length)}`;
+}
+
+/**
+ * Buduje (lub odświeża z cache) obraz bazowy: obraz kitu ze wszystkimi
+ * harnessami (OpenCode, Claude Code, Codex CLI) w pinowanych wersjach,
+ * a gdy instancja ma `environment/Dockerfile` — na nim obraz pochodny
+ * ze środowiskiem firmy. Zwraca tag obrazu, od którego startują obrazy zadań.
+ */
 export function ensureBaseImage(engine: string, root: string): string {
   const versions = Object.fromEntries(HARNESSES.map((h) => [h, harnessVersion(root, h)])) as Record<HarnessName, string>;
-  const image = baseImageTag(root);
+  const kit = kitImageTag(root);
   must(
     engine,
     [
@@ -226,11 +316,25 @@ export function ensureBaseImage(engine: string, root: string): string {
       "--build-arg",
       `CODEX_VERSION=${versions.codex}`,
       "-t",
-      image,
+      kit,
       join(root, ".bench-kit", "docker"),
     ],
     "budowa obrazu bazowego",
     { timeout: 900_000 },
+  );
+  const dockerfile = environmentDockerfile(root);
+  if (!dockerfile) return kit;
+  if (!/^\s*FROM\s+\$\{?BENCH_BASE\}?(\s|$)/m.test(readFileSync(dockerfile, "utf8"))) {
+    throw new Error(
+      `${ENVIRONMENT_DIR}/Dockerfile musi startować od obrazu kitu: \`ARG BENCH_BASE\` + \`FROM \${BENCH_BASE}\` — harnessy prób i ocena żyją w tym obrazie`,
+    );
+  }
+  const image = baseImageTag(root);
+  must(
+    engine,
+    ["build", "-q", "--build-arg", `BENCH_BASE=${kit}`, "-t", image, join(root, ENVIRONMENT_DIR)],
+    `budowa środowiska instancji (${ENVIRONMENT_DIR}/Dockerfile)`,
+    { timeout: 1_800_000 },
   );
   return image;
 }

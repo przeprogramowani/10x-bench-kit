@@ -79,6 +79,21 @@ export interface RunOptions {
   evaluate: boolean;
   budget_usd: number | null;
   engine: string | null;
+  /** Bezpiecznik środowiska (domyślnie włączony; `--no-breaker` wyłącza). Brak pola = włączony. */
+  breaker?: boolean;
+}
+
+/**
+ * Bezpiecznik: pierwsza awaria środowiska (infra_failure, kill sygnałem,
+ * provider_error po retry, proces próby bez zachowanej próby, błąd oceny)
+ * wstrzymuje zlecanie — kolejne próby na tej samej maszynie i kluczu
+ * zawiodłyby tak samo, a każda kosztuje. Zdejmuje go `bench run resume`.
+ */
+export interface Breaker {
+  at: string;
+  job: string;
+  kind: "attempt" | "evaluate";
+  reason: string;
 }
 
 export interface RunState {
@@ -91,6 +106,8 @@ export interface RunState {
   status: RunStatus;
   /** Dlaczego bieg przestał zlecać próby: "budżet" / "cancel" / null. */
   stop_reason: string | null;
+  /** Wyzwolony bezpiecznik środowiska — bieg w pauzie do `bench run resume`. */
+  breaker?: Breaker | null;
   options: RunOptions;
   projection: { projected_usd: number; projection_unknown: number; estimated_trials: number };
   /** Koszt zakończonych prób biegu. */

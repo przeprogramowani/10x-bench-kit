@@ -196,7 +196,60 @@ export function parseBacklogMeta(text) {
   for (const [name, f] of entries) {
     const rawClass = f.get("class");
     const klass = rawClass && !rawClass.startsWith("<") ? rawClass.split(/\s+[—–-]\s+|\(|;/)[0]?.trim().toLowerCase().slice(0, 32) || null : null;
-    meta.set(name, { class: klass });
+    // Referencja (zmergowany commit) — do porównania rozmiaru zmian z tym,
+    // ile kodu ta sama zmiana zajęła człowiekowi.
+    const reference = f.get("reference")?.match(/\b[0-9a-f]{40}\b/)?.[0] ?? null;
+    meta.set(name, { class: klass, reference });
   }
   return meta;
+}
+
+/**
+ * Blok jakości rubryki (RUBRIC_AUTHORING.md): cztery kryteria o stałych
+ * nazwach w każdej rubryce — dzięki nim jakość da się porównać PONAD
+ * zadaniami, a nie tylko zaliczenie.
+ */
+export const QUALITY_CRITERIA = ["scope-discipline", "convention-fit", "diff-economy", "tests-for-change"];
+
+/**
+ * Porównanie parowe ocen (nie zaliczeń) na wspólnych zadaniach.
+ * `scores`: Map<task, Map<model, number>>. Różnica nie większa niż `tie`
+ * (szum sędziego) to remis — inaczej 0.97 vs 0.93 liczyłoby się jako
+ * wygrana, a to ta sama ocena przeczytana dwa razy. Rozstrzygnięte = test
+ * znaków po zadaniach p < 0.05, jak przy zaliczeniach.
+ */
+export function pairedScores(scores, { tie = 0 } = {}) {
+  const models = [...new Set([...scores.values()].flatMap((m) => [...m.keys()]))].sort();
+  const out = [];
+  for (let i = 0; i < models.length; i++) {
+    for (let j = i + 1; j < models.length; j++) {
+      const [a, b] = [models[i], models[j]];
+      const diffs = [];
+      for (const [, m] of scores) {
+        const sa = m.get(a);
+        const sb = m.get(b);
+        if (typeof sa !== "number" || typeof sb !== "number") continue;
+        diffs.push(sa - sb);
+      }
+      if (!diffs.length) continue;
+      const win = diffs.filter((d) => d > tie + 1e-9).length;
+      const loss = diffs.filter((d) => d < -tie - 1e-9).length;
+      const ci = bootstrapMean(diffs, { seed: 13 });
+      const p = signTestP(win, win + loss);
+      out.push({
+        a,
+        b,
+        shared_tasks: diffs.length,
+        a_wins: win,
+        ties: diffs.length - win - loss,
+        b_wins: loss,
+        mean_diff: ci.mean,
+        lo: ci.lo,
+        hi: ci.hi,
+        sign_test_p: p,
+        resolved: p < 0.05,
+      });
+    }
+  }
+  return out;
 }

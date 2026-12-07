@@ -485,6 +485,18 @@ export function planChanges(root: string, base: string): { base: string; groups:
         commit_message: "chore(kit): bench-kit update",
       });
       if (!update && g.messages.length === 0) g.messages.push("ręczna edycja strefy narzędzia — zmienia ją wyłącznie `10x bench-kit update`");
+    } else if (c.path.startsWith("environment/")) {
+      g = group("environment", {
+        title: "środowisko prób (environment/)",
+        impact: "neutral",
+        needs_pr: false,
+        commit_message: "chore(env): środowisko prób instancji",
+      });
+      if (g.messages.length === 0) {
+        g.messages.push(
+          "toolchain prób i oceny — jak bump harnessu: era się nie zamyka, ale próby sprzed zmiany biegły na innym obrazie; przy istniejących wynikach wspomnij o tym w opisie commita",
+        );
+      }
     } else if (c.path === "AGENTS.md" || skillsPath(c.path)) {
       g = group("shared", {
         title: "strefa współdzielona (skille, AGENTS.md)",
@@ -499,7 +511,7 @@ export function planChanges(root: string, base: string): { base: string; groups:
     claimed.add(c.path);
   }
 
-  const order = ["coordination", "task:", "pool:", "results:", "rubric:", "guard:", "config", "shared", "tool", "other", "blocked:"];
+  const order = ["coordination", "environment", "task:", "pool:", "results:", "rubric:", "guard:", "config", "shared", "tool", "other", "blocked:"];
   const rank = (key: string) => order.findIndex((p) => key === p || key.startsWith(p));
   const sorted = [...groups.values()].sort((a, b) => rank(a.key) - rank(b.key) || a.key.localeCompare(b.key));
   return { base: git.base, groups: sorted, transient };
