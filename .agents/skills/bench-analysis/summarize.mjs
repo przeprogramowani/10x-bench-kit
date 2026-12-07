@@ -15,7 +15,10 @@
  * przemilczane), koszt nieznany jako nieznany. Ponad zadaniami
  * (analytics.mjs): widok klasa × model z jednostką = zadanie, porównania
  * parowe modeli na wspólnych zadaniach, rozdzielczość (ile zadań na jaką
- * różnicę).
+ * różnicę), a po niej JAKOŚĆ zaliczonej pracy i CENA — gdy skuteczność
+ * modeli się nie różni (sufit), decyzja idzie po nich.
+ *
+ *   node summarize.mjs --root <instancja> [--judge-noise 0.1] …
  *
  *   node summarize.mjs --root <instancja> [--task <slug>] [--out <plik.json>] [--html <plik.html>]
  *
@@ -27,7 +30,7 @@
 import { readFileSync, readdirSync, existsSync, writeFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { classView, pairedComparisons, parseBacklogMeta, passHatK, resolvableGap, tasksNeeded } from "./analytics.mjs";
+import { bootstrapMean, classView, pairedComparisons, pairedScores, parseBacklogMeta, passHatK, QUALITY_CRITERIA, resolvableGap, tasksNeeded } from "./analytics.mjs";
 
 const argv = process.argv.slice(2);
 const arg = (name, fallback = null) => {
@@ -42,6 +45,11 @@ const htmlPath = arg("--html");
 const headTitle = arg("--title");
 const headLede = arg("--lede");
 const headEyebrow = arg("--eyebrow");
+// Szum sędziego: różnica ocen jednej próby między dwiema ocenami tym samym
+// sędzią. 0.1 to rozrzut zmierzony na re-ocenach; instancja, która zmierzy
+// własny (bench evaluate tej samej próby dwa razy), podaje go tu.
+const judgeNoiseArg = arg("--judge-noise");
+const JUDGE_NOISE = judgeNoiseArg === null ? 0.1 : Number(judgeNoiseArg);
 
 const dirs = (p) =>
   existsSync(p) ? readdirSync(p).filter((d) => statSync(join(p, d)).isDirectory()) : [];
@@ -86,7 +94,71 @@ function reviewBurden(attemptDir) {
   return { files, added, removed };
 }
 
+/**
+ * Rozmiar zmiany w liniach, osobno kod i testy. Testy i snapshoty nie
+ * są "objętością" rozwiązania — liczą się osobno, bo dopisanie testów to
+ * zaleta, nie koszt. Pliki generowane (lockfile, go.sum) pomijamy.
+ */
+const isTestFile = (f) =>
+  /(^|\/)(__tests__|__snapshots__|tests?|spec|specs|testdata|e2e|e2e-tests|fixtures)\//.test(f) ||
+  /([._-](test|spec)\.[^/]+|_test\.go|\.snap)$/.test(f);
+const isGeneratedFile = (f) => /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|go\.sum|Cargo\.lock|poetry\.lock|uv\.lock)$/.test(f);
+function diffStats(perFile) {
+  const out = { prod_lines: 0, test_lines: 0, prod_files: [], test_files: 0 };
+  for (const [f, lines] of perFile) {
+    if (isGeneratedFile(f)) continue;
+    if (isTestFile(f)) {
+      out.test_lines += lines;
+      out.test_files++;
+    } else {
+      out.prod_lines += lines;
+      out.prod_files.push(f);
+    }
+  }
+  return out;
+}
+function patchFiles(text) {
+  const perFile = new Map();
+  let cur = null;
+  for (const l of text.split("\n")) {
+    const head = l.match(/^diff --git a\/.* b\/(.*)$/);
+    if (head) {
+      cur = head[1];
+      perFile.set(cur, 0);
+    } else if (cur && !l.startsWith("+++") && !l.startsWith("---") && (l.startsWith("+") || l.startsWith("-"))) {
+      perFile.set(cur, perFile.get(cur) + 1);
+    }
+  }
+  return perFile;
+}
+
 const threshold = passThreshold();
+const backlogPath = join(root, "tasks", "backlog.md");
+const backlogMeta = existsSync(backlogPath) ? parseBacklogMeta(readFileSync(backlogPath, "utf8")) : new Map();
+
+/**
+ * Zmiana referencyjna (zmergowany commit z backlogu albo raportu budowy)
+ * z lokalnego klonu `.repos/<repo>` — skala, do której przykładamy rozmiar
+ * diffu modelu. Bez klonu lub SHA: null z powodem, nigdy zgadywanie.
+ */
+function referenceDiff(task) {
+  const yaml = readIf(join(root, "tasks", task, "task.yaml")) ?? "";
+  const repo = yaml.match(/^repo:\s*["']?([^"'\s#]+)/m)?.[1] ?? null;
+  const report = (readIf(join(root, "reports", `${task}-build.md`)) ?? "").replace(/\s+/g, " ");
+  const sha = backlogMeta.get(task)?.reference ?? report.match(/reference ([0-9a-f]{40})/)?.[1] ?? null;
+  if (!sha) return { sha: null, reason: "brak SHA referencji w backlogu i raporcie budowy" };
+  const clone = repo ? join(root, ".repos", repo) : null;
+  if (!clone || !existsSync(clone)) return { sha, reason: `brak klonu .repos/${repo ?? "?"}` };
+  const run = spawnSync("git", ["-C", clone, "show", "--numstat", "--format=", "--no-renames", sha], { encoding: "utf8", maxBuffer: 256 << 20 });
+  if (run.status !== 0) return { sha, reason: `git show ${sha.slice(0, 12)} nie powiódł się (płytki klon? git fetch origin ${sha})` };
+  const perFile = new Map();
+  for (const line of run.stdout.split("\n")) {
+    const m = line.match(/^(\d+|-)\t(\d+|-)\t(.+)$/);
+    if (m) perFile.set(m[3], (Number(m[1]) || 0) + (Number(m[2]) || 0));
+  }
+  const st = diffStats(perFile);
+  return { sha, prod_lines: st.prod_lines, test_lines: st.test_lines, prod_files: st.prod_files.length, files: st.prod_files };
+}
 
 // --- jak oceniane jest zadanie: bramki z task.yaml, kryteria z rubryki ---
 // Odczyt bez zależności yaml, jak reszta tego pliku: interesuje nas lista
@@ -183,6 +255,25 @@ function breakdownOf(trials, evaluation) {
   return { gates, criteria };
 }
 
+const bootstrapOrNull = (xs) => (xs.length ? bootstrapMean(xs, { seed: 17 }) : null);
+
+/** Jakość zaliczonych prób modelu na zadaniu: mediany oceny sędziego, bloku jakości i rozmiaru. */
+function qualityOf(passed) {
+  if (!passed.length) return null;
+  const med = (f) => median(passed.map(f).filter((v) => typeof v === "number"));
+  const criteria = {};
+  for (const c of QUALITY_CRITERIA) criteria[c] = med((t) => t.breakdown.criteria[c]);
+  return {
+    trials: passed.length,
+    judge: med((t) => t.scores.judge),
+    criteria,
+    prod_lines: med((t) => t.diff?.prod_lines),
+    test_lines: med((t) => t.diff?.test_lines),
+    size_vs_reference: med((t) => t.diff?.size_vs_reference),
+    outside_reference_files: med((t) => t.diff?.outside_reference_files),
+  };
+}
+
 /** Wynik każdej asercji w próbie: guardy z checks.json, kryteria sędziego z judge.json. */
 function trialBreakdown(resultDir, attemptDir, result) {
   const gates = {};
@@ -195,19 +286,21 @@ function trialBreakdown(resultDir, attemptDir, result) {
     }
   }
   const criteria = {};
+  const why = {};
   const judge = readIf(join(resultDir, "judge.json"));
   if (judge) {
     try {
       for (const v of JSON.parse(judge)) {
         for (const [name, c] of Object.entries(v?.parsed?.criteria ?? {})) {
           if (typeof c?.score === "number") criteria[name] = c.score;
+          if (typeof c?.justification === "string") why[name] = c.justification;
         }
       }
     } catch {
       // jw.
     }
   }
-  return { gates, criteria, scores: result.scores ?? {} };
+  return { gates, criteria, why, scores: result.scores ?? {} };
 }
 
 /** Klucz ery jak w runnerze (lib/era.ts → eraKey) — ta sama krotka, ta sama kolejność. */
@@ -317,6 +410,8 @@ for (const task of dirs(resultsRoot)) {
   if (onlyTask && task !== onlyTask) continue;
   const models = [];
   const evaluation = evaluationSpec(task);
+  const reference = referenceDiff(task);
+  const refFiles = new Set(reference.files ?? []);
 
   // Najpierw wszystkie wyniki zadania — bieżąca era wybierana nad całością,
   // żeby żaden model nie liczył się w innej erze niż reszta.
@@ -358,6 +453,19 @@ for (const task of dirs(resultsRoot)) {
         scores: r.scores ?? {},
         breakdown: trialBreakdown(join(resultsRoot, task, modelDir, trialDir), join(attemptsRoot, task, modelDir, trialDir), r),
         review: reviewBurden(join(attemptsRoot, task, modelDir, trialDir)),
+        diff: (() => {
+          const patch = readIf(join(attemptsRoot, task, modelDir, trialDir, "patch.diff"));
+          if (patch === null) return null;
+          const st = diffStats(patchFiles(patch));
+          return {
+            prod_lines: st.prod_lines,
+            test_lines: st.test_lines,
+            prod_files: st.prod_files.length,
+            // pliki kodu, których referencja nie ruszała — sygnał zakresu
+            outside_reference_files: reference.files ? st.prod_files.filter((f) => !refFiles.has(f)).length : null,
+            size_vs_reference: reference.prod_lines ? st.prod_lines / reference.prod_lines : null,
+          };
+        })(),
       });
     }
     const excluded = excludedAttempts(join(attemptsRoot, task, modelDir));
@@ -422,6 +530,9 @@ for (const task of dirs(resultsRoot)) {
           }
         : null,
       breakdown: breakdownOf(trials, evaluation),
+      // JAKOŚĆ ZALICZONYCH: jak zbudowana jest praca, która przeszła bramkę.
+      // Niezaliczone liczy już pass rate — tu by go tylko dublowały.
+      quality: qualityOf(trials.filter((t) => t.passed)),
       trials_detail: trials,
     });
   }
@@ -542,6 +653,7 @@ for (const task of dirs(resultsRoot)) {
 
   tasks.push({
     task,
+    reference: { sha: reference.sha, prod_lines: reference.prod_lines ?? null, test_lines: reference.test_lines ?? null, prod_files: reference.prod_files ?? null, reason: reference.reason ?? null },
     site_rows: siteRows,
     site_stamps: rawStamps,
     evaluation,
@@ -583,8 +695,6 @@ for (const task of dirs(resultsRoot)) {
 }
 
 // --- ponad zadaniami: klasy, porównania parowe, rozdzielczość ---
-const backlogPath = join(root, "tasks", "backlog.md");
-const backlogMeta = existsSync(backlogPath) ? parseBacklogMeta(readFileSync(backlogPath, "utf8")) : new Map();
 const classOf = new Map([...taskRates.keys()].map((t) => [t, backlogMeta.get(t)?.class ?? null]).filter(([, c]) => c));
 const classes = classView(taskRates, classOf);
 // Kotwice (zadania z publicznych repo, MINING.md) sprawdzają ustawienie
@@ -600,6 +710,98 @@ const paired = {
       .filter((c) => c.class !== "anchor")
       .map((c) => [c.class, pairedComparisons(decisionRates, new Set([...decisionRates.keys()].filter((t) => (classOf.get(t) ?? "(bez klasy)") === c.class)))]),
   ),
+};
+
+// --- ponad zadaniami: JAKOŚĆ i CENA ---
+// Skuteczność mówi, czy praca przechodzi. Gdy przechodzi u kilku modeli
+// (sufit), różnicuje je to, JAK jest zbudowana, i ile kosztuje. Jakość to
+// ocena sędziego ZALICZONYCH prób; blok jakości rubryki (stałe nazwy
+// kryteriów) daje osie porównywalne między zadaniami.
+const decisionTasks = tasks.filter((t) => !anchorTasks.has(t.task));
+const measuredRows = (t) => t.models.filter((m) => m.trials > 0);
+const judgeOfPasses = new Map(
+  decisionTasks.map((t) => [t.task, new Map(measuredRows(t).filter((m) => m.quality?.judge != null).map((m) => [m.model_id, m.quality.judge]))]),
+);
+const rubricGaps = decisionTasks
+  .map((t) => ({ task: t.task, missing: QUALITY_CRITERIA.filter((c) => !(t.evaluation?.judge?.criteria ?? []).some((x) => x.name === c)) }))
+  .filter((g) => g.missing.length);
+
+const qualityModels = [...new Set(decisionTasks.flatMap((t) => measuredRows(t).map((m) => m.model_id)))].sort().map((model) => {
+  const rows = decisionTasks.map((t) => measuredRows(t).find((m) => m.model_id === model)).filter(Boolean);
+  const q = rows.map((m) => m.quality).filter(Boolean);
+  const avg = (xs) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
+  const criteria = {};
+  for (const c of QUALITY_CRITERIA) {
+    const xs = q.map((x) => x.criteria[c]).filter((v) => typeof v === "number");
+    criteria[c] = { mean: avg(xs), tasks: xs.length };
+  }
+  const cpp = rows.map((m) => m.expected_cost_per_pass).filter((v) => v !== null);
+  return {
+    model,
+    tasks: rows.length,
+    tasks_with_pass: q.length,
+    pass_rate_mean: avg(rows.map((m) => m.pass_rate)),
+    judge_of_passes: q.length ? bootstrapOrNull(q.map((x) => x.judge).filter((v) => typeof v === "number")) : null,
+    criteria,
+    size_vs_reference_median: median(q.map((x) => x.size_vs_reference).filter((v) => typeof v === "number")),
+    test_lines_median: median(q.map((x) => x.test_lines).filter((v) => typeof v === "number")),
+    outside_reference_files: q.reduce((a, x) => a + (x.outside_reference_files ?? 0), 0),
+    // średnia po zadaniach z choć jednym zaliczeniem; zadania bez zaliczenia
+    // nie mają tej liczby (tasks_with_pass < tasks mówi, ile ich jest)
+    cost_per_pass_mean: avg(cpp),
+    spend_usd: rows.reduce((a, m) => a + m.spend_usd, 0),
+  };
+});
+
+// Zaliczone, a wyraźnie słabsze od najlepszego zaliczonego rozwiązania tego
+// zadania: kandydaci na "błąd, którego testy nie złapały" — z kryteriami,
+// na których stracili, i uzasadnieniem sędziego.
+const belowBest = [];
+for (const t of decisionTasks) {
+  const passedTrials = measuredRows(t).flatMap((m) => m.trials_detail.filter((x) => x.passed).map((x) => ({ m, x })));
+  const best = Math.max(...passedTrials.map(({ x }) => x.scores.judge ?? -1));
+  for (const { m, x } of passedTrials) {
+    const j = x.scores.judge;
+    if (typeof j !== "number" || best - j <= JUDGE_NOISE + 1e-9) continue;
+    const lost = Object.entries(x.breakdown.criteria)
+      .filter(([, v]) => v < 1)
+      .sort((a, b) => a[1] - b[1])
+      .map(([name, v]) => ({ criterion: name, score: v, quality_block: QUALITY_CRITERIA.includes(name), why: x.breakdown.why[name] ?? null }));
+    belowBest.push({ task: t.task, model: m.model_id, trial: x.trial, judge: j, best, lost });
+  }
+}
+
+// Kolejność rozstrzygania: skuteczność → jakość → cena. Model odpada tylko
+// na ROZSTRZYGNIĘTEJ różnicy (test znaków); wśród pozostałych decyduje
+// cena — jako wybór TYMCZASOWY, z tym, co go może obalić.
+const pairedQuality = pairedScores(judgeOfPasses, { tie: JUDGE_NOISE });
+const dropped = [];
+const alive = new Set(qualityModels.map((m) => m.model));
+const loserOf = (c) => (c.a_wins > c.b_wins ? c.b : c.a);
+for (const c of paired.all.filter((c) => c.resolved)) {
+  const l = c.a_wins > c.b_wins ? c.b : c.a;
+  if (alive.delete(l)) dropped.push({ model: l, axis: "skuteczność", vs: l === c.a ? c.b : c.a, p: c.sign_test_p });
+}
+for (const c of pairedQuality.filter((c) => c.resolved && alive.has(c.a) && alive.has(c.b))) {
+  const l = loserOf(c);
+  if (alive.delete(l)) dropped.push({ model: l, axis: "jakość", vs: l === c.a ? c.b : c.a, p: c.sign_test_p });
+}
+const byPrice = qualityModels.filter((m) => alive.has(m.model) && m.cost_per_pass_mean !== null).sort((a, b) => a.cost_per_pass_mean - b.cost_per_pass_mean);
+const qualityDecision = {
+  order: "skuteczność → jakość → cena",
+  pick: byPrice[0]?.model ?? null,
+  decided_by: alive.size <= 1 ? (dropped.at(-1)?.axis ?? null) : "cena",
+  // tymczasowy = wybór po cenie wśród modeli, których skuteczności i jakości
+  // ten zbiór zadań nie rozróżnia; obala go rozstrzygnięta różnica
+  provisional: alive.size > 1,
+  still_in: [...alive],
+  dropped,
+  note:
+    alive.size > 1
+      ? `Skuteczność i jakość ${[...alive].join(", ")} są nierozróżnialne na ${decisionTasks.length} zadaniach ` +
+        `(rozdzielczość skuteczności ~${resolvableGap(decisionRates.size) ?? "—"} pp, remis jakości = różnica ≤ ${JUDGE_NOISE}). ` +
+        "Wybór po cenie jest tymczasowy: obala go rozstrzygnięta różnica skuteczności albo jakości przy większej liczbie zadań lub prób."
+      : null,
 };
 
 const out = {
@@ -622,6 +824,16 @@ const out = {
     resolvable_gap_pp: resolvableGap(decisionRates.size),
     tasks_needed: { "20pp": tasksNeeded(0.2), "30pp": tasksNeeded(0.3), "50pp": tasksNeeded(0.5) },
     assumption: "porównanie parowe na wspólnych zadaniach, α=0.05, moc 0.8, rozbieżność modeli ψ=δ+0.1",
+  },
+  quality: {
+    judge_noise: JUDGE_NOISE,
+    judge_noise_source: judgeNoiseArg === null ? "założony (0.1), niezmierzony w tej instancji" : "podany flagą --judge-noise",
+    criteria: QUALITY_CRITERIA,
+    rubric_gaps: rubricGaps,
+    models: qualityModels,
+    paired: pairedQuality,
+    below_best: belowBest,
+    decision: qualityDecision,
   },
   total_spend_usd: tasks.reduce((s, t) => s + t.spend_usd, 0),
 };
@@ -661,6 +873,9 @@ if (htmlPath) {
     generated_at: out.generated_at,
     pass_threshold: threshold,
     runs: [{ id: "summary", generated_at: out.generated_at, total_cost_usd: out.total_spend_usd, trials: 0 }],
+    // Jakość i cena — pole opcjonalne szablonu, jak evaluation: podaje je
+    // tylko ten skill, więc w `bench leaderboard` sekcji nie ma.
+    quality: out.quality,
     tasks: out.tasks.map((t) => ({
       task: t.task,
       eras: [{

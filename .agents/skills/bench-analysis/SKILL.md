@@ -4,12 +4,15 @@ description: >-
   Agent-supported analysis of the benchmark's results, in conversation
   with the user, ending in a decision: which model (and which tool — Claude
   Code, Codex, OpenCode) gets which class of work, at what cost per
-  acceptable result, with how much confidence. Computes everything
+  acceptable result, with how much confidence. Three axes, in order:
+  reliability, quality of the passing work, price. Computes everything
   deterministically with summarize.mjs over the tracked results/ tree —
   per task: pass rate with interval, pass^k, cost per acceptable
-  result, review burden, excluded attempts; across tasks: class × model
-  (tasks as the unit), paired comparisons on shared tasks (sign test),
-  and how big a difference the task set can resolve. Renders a one-page
+  result, quality of passing attempts (judge criteria, diff size vs the
+  reference change), review burden, excluded attempts; across tasks:
+  class × model (tasks as the unit), paired comparisons on shared
+  tasks (sign test) for pass rate and for quality, defects the tests
+  missed, and how big a difference the task set can resolve. Renders a one-page
   HTML verdict and a short narrative; explains surprising results from
   preserved attempts (EXPLAIN.md). Use after bench-evaluate, when a new
   model is compared with the incumbent, or when the user asks "analyse
@@ -36,10 +39,30 @@ different question, and a different unit — not the median score but:
 expected cost per acceptable result = cost per attempt ÷ pass rate
 ```
 
-That number folds quality and price into one figure, because a model
-that fails half the time costs double per usable output. A model with
-no passes has no such number — that is reported as **"brak"**, never
-as a large one.
+That number folds reliability and price into one figure, because a
+model that fails half the time costs double per usable output. A model
+with no passes has no such number — that is reported as **"brak"**,
+never as a large one.
+
+It does not fold in **how the passing work is built**. Two models that
+both pass can differ in what a reviewer gets: a race the tests missed,
+a diff twice the size it needs to be, a second pattern next to the
+repo's own. When several models pass — and on a good task set they
+often all do — that difference *is* the decision, together with price.
+So the decision runs on three axes, in this order:
+
+1. **reliability** — pass rate (the gate), ranked on the interval's
+   lower bound;
+2. **quality of the passing work** — the judge's score of passing
+   attempts, the rubric's quality block (`scope-discipline`,
+   `convention-fit`, `diff-economy`, `tests-for-change`, fixed names in
+   every rubric — RUBRIC_AUTHORING.md), the size of the code change
+   against the reference commit, files touched outside it;
+3. **price** — cost per acceptable result; the cheaper of two models
+   indistinguishable on 1 and 2 is the better pick.
+
+A model drops out only on a **resolved** difference (sign test over
+tasks) on axis 1, then on axis 2; among those left, price decides.
 
 ## Hard rules
 
@@ -52,15 +75,20 @@ as a large one.
    tasks, rubrics or `bench.config.yaml`. This skill reads and
    renders. A wrong score is EXPLAIN.md's job; a missing cell is
    bench-evaluate.
-3. **Reliability first, price second — and ties are reported as ties.**
-   Ranking runs on the LOWER bound of the pass-rate interval, never on
-   the median score and never on price alone: a small sample is itself
-   uncertainty and has to count against a model, otherwise 2/2 reads
-   as "100% reliable" and the cheapest model wins on two trials.
-   Price decides only between models of practically equal reliability.
-   When intervals overlap, say the difference is unresolved and that
-   the honest response is more trials — not "so take the cheaper one".
-   This is the single most common way a summary misleads.
+3. **Reliability first, then quality, then price — and ties are
+   reported as ties.** Ranking runs on the LOWER bound of the pass-rate
+   interval, never on the median score and never on price alone: a
+   small sample is itself uncertainty and has to count against a
+   model, otherwise 2/2 reads as "100% reliable" and the cheapest model
+   wins on two trials. When reliability is unresolved, compare the
+   quality of the passing work (`quality` block); when that is
+   unresolved too, the cheaper model is the pick — stated as
+   **provisional**, with what would overturn it (the gap the task set
+   cannot resolve on either axis), never as "the models are equal".
+   Reading a tie on reliability as "equal, so take the cheaper one"
+   while skipping quality is the single most common way a summary
+   misleads; reading it as "nothing to say until more trials" is the
+   second — the passing attempts already say a lot.
 4. **Eras are not mixed.** `summarize.mjs` keeps only each task's
    current era (highest scoring version, preferring the era judged on
    the configured `judge.mode` path) and counts the rest per cell as
@@ -78,7 +106,26 @@ as a large one.
 7. **Review burden never enters scoring.** It is reported as a column
    about the operator's time. The moment it is weighted it becomes an
    axis models are optimized against, and it stops being an honest
-   observation.
+   observation. It does enter the *analysis*: the size of the code
+   change against the reference and files outside it are part of the
+   quality axis — read next to the judge's score, never alone (a short
+   diff that skipped a requirement is not economy).
+
+11. **Quality differences need the noise threshold.** One judge reading
+    of one attempt moves by about ±0.1 between evaluations; a
+    difference within `quality.judge_noise` is a tie, and the quality
+    comparison is per task (sign test), like reliability. Say whether
+    the noise was measured in this instance or assumed
+    (`judge_noise_source`); re-evaluating a sample of preserved
+    attempts measures it, and `--judge-noise` feeds it back.
+12. **Defects the tests missed are named.** A passing attempt scored
+    clearly below the best passing attempt of the same task
+    (`quality.below_best`) is the most useful thing the run tells a
+    team choosing a cheaper model: what slipped through green guards.
+    Name each one in a sentence (task, model, the criterion and the
+    judge's justification). They are judgements of one judge reading,
+    not proven bugs — EXPLAIN.md confirms one from the attempt when it
+    matters.
 
 8. **Class claims rest on tasks, not trials.** Five trials of one task
    measure that task. A statement about "bugfixes" needs bugfix
@@ -115,6 +162,10 @@ node <skill>/summarize.mjs --root . --html summary.html \
   --eyebrow "<kicker>" --title "<title>" --lede "<one or two sentences>"
 ```
 
+`--judge-noise <x>` sets the threshold below which two quality scores
+are a tie (default 0.1, assumed; pass the value this instance
+measured).
+
 `--title`, `--lede` and `--eyebrow` set the masthead. Omit one and the
 page falls back to the template's neutral default; pass `""` to drop
 that element entirely.
@@ -122,8 +173,12 @@ that element entirely.
 It reads only git-tracked trees — `results/**/result.json` for score,
 cost, duration and stamps, `results/**/judge.json` for per-criterion
 judge scores, `attempts/**/checks.json` for per-guard results,
-`attempts/**/patch.diff` for review burden, and the task's `task.yaml`
-plus its rubric for what the task is graded on — so it works on a fresh
+`attempts/**/patch.diff` for review burden and diff size, the task's
+`task.yaml` plus its rubric for what the task is graded on, and the
+reference commit (Reference in `tasks/backlog.md`, else the build
+report) from the local clone `.repos/<repo>` for the size of the
+human change (absent clone → `tasks[].reference.reason`, size
+columns empty) — so it works on a fresh
 clone, without `workspace/`. It writes nothing
 except the files you name.
 
@@ -184,6 +239,15 @@ resolve it; `cheapest_in_tie` is context, never the pick.
 - `paired`: every model pair on shared tasks, overall and per class,
   with wins/ties/losses, mean difference, sign-test p and `resolved`;
 - `power`: what the task set can resolve and what a smaller gap needs;
+- `quality`: per model the judge score of passing attempts (mean over
+  tasks with an interval), the quality-block criteria (with how many
+  tasks carry each), code size against the reference (median ratio),
+  files outside the reference, cost per acceptable result; `paired`
+  quality comparisons with the noise threshold; `below_best` (defects
+  the tests missed); `rubric_gaps` (tasks whose rubric lacks the
+  quality block — the criteria columns then rest on fewer tasks); and
+  `decision`, which applies the order reliability → quality → price
+  (`pick`, `provisional`, `dropped` with the axis and p);
 - `anchors`: the `anchor`-class tasks (rule 10), reported per model on
   their own — excluded from `paired` and `power`, so a
   public-repo task never moves a routing comparison.
@@ -231,9 +295,15 @@ The page carries the numbers; your text carries what the numbers do not
 say. Keep it to a few lines and include, when true:
 
 - **the decision**: route this class of work to X at $N per acceptable
-  result. It is a *class* decision only when the class view says
-  `class` and the paired comparison is `resolved`; otherwise it is a
-  per-task observation, and you say so;
+  result, and on which axis it was decided (reliability, quality, or
+  price among the indistinguishable — then *provisional*). It is a
+  *class* decision only when the class view says `class` and the
+  paired comparison is `resolved`; otherwise it is a per-task
+  observation, and you say so;
+- **the quality of the passing work**, always when more than one model
+  passes: who builds closer to the repo (quality block), whose diffs
+  are economical or bloated against the reference, and the defects the
+  tests missed (`below_best`), one sentence each;
 - **the anchors**, when any exist: whether the instance's numbers on
   them sit near the published ones. A wild divergence points at the
   setup (harness, judge) before the models;
@@ -245,7 +315,9 @@ say. Keep it to a few lines and include, when true:
 - **the confidence**: trial counts, and which comparisons the sample
   cannot support;
 - **the gaps**: unmeasured cells with reasons, more than one era,
-  guards that discriminated nothing;
+  guards that discriminated nothing, rubrics without the quality block
+  (`rubric_gaps`: their next version adds it, and a re-evaluation of
+  the preserved attempts — no new attempts — fills the comparison);
 - **the expiry**: this holds for these model versions and this task
   definition.
 
@@ -262,12 +334,15 @@ the user's choice.
   (one chain, one fault class, evidence from the attempt).
 - Not a measurement. Missing cells and thin trial counts go back to
   **bench-evaluate** — and "buy more trials on the cheap models" is
-  frequently the right recommendation to end on, because pass rate is
-  the only number the decision is truly sensitive to.
+  frequently the right recommendation to end on. When pass rates sit
+  at the ceiling, more trials mostly confirm the ceiling; the
+  decision then rests on quality and price, and harder tasks
+  (bench-create-task) are what restores resolution on reliability.
 
 ## Closing message
 
-End with: the decision in one line, the path to the rendered page, the
-trial counts it rests on, the gaps (unmeasured cells, eras), and one
+End with: the decision in one line (with the axis that decided it),
+the path to the rendered page, the trial counts it rests on, the gaps
+(unmeasured cells, eras, rubrics without the quality block), and one
 next step — more trials where they are cheap, a new task class to widen
 the conclusion, or nothing, because the decision is made.

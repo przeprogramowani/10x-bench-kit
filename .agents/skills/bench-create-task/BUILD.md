@@ -169,7 +169,10 @@ the request, refuse the order.
 `evaluation-pool/judge/<name>-rubric.md` per RUBRIC_AUTHORING.md, from
 the order's Evaluation axis. The tests carry correctness, so the
 rubric grades what they can't see: scope, quality, the reviewers' do's
-and don'ts.
+and don'ts. Every rubric carries the quality block under its fixed
+names (`scope-discipline`, `convention-fit`, `diff-economy`,
+`tests-for-change`), anchored for this task: it is what lets
+bench-analysis compare models on how they build when they all pass.
 
 ### 7. `task.yaml`
 
