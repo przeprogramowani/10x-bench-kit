@@ -74,7 +74,11 @@ procedury (pliki obok SKILL.md) dopiero, gdy są potrzebne:
   supervisora w tle i od razu wraca z id biegu; stan kolejki żyje
   w `attempts/.runs/<id>/`, każda próba to osobny proces `bench attempt`
   (crash jednego kończy tę próbę, nie bieg), a martwego supervisora
-  zastępuje `bench run resume <id>`, odtwarzając stan z dysku. Agent
+  zastępuje `bench run resume <id>`, odtwarzając stan z dysku.
+  Pierwsza awaria środowiska (infra, OOM, limit klucza, błąd oceny)
+  wyzwala bezpiecznik: bieg wstrzymuje zlecanie prób i ocen, zanim
+  zapłaci za kolejne porażki tej samej przyczyny; `bench run resume`
+  dopiero po naprawie. Agent
   odpowiada na "jak idzie?" z `bench run status --json`, nigdy nie
   trzyma tury otwartej. `bench attempt` zajmuje numer próby markerem
   `running.json` przed startem kontenera, więc kilka procesów (per

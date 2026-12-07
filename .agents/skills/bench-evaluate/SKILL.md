@@ -121,6 +121,18 @@ your own turn open.
 - **Failed attempt:** its reason is in the status row, the full log
   in `attempts/.runs/<id>/jobs/`. An infra failure isn't retried
   automatically. Look at it first (rule 3).
+- **Breaker (`BEZPIECZNIK` in status, run `paused`):** the first
+  failure that isn't the model's (infra failure, a kill by signal or
+  OOM, a provider error that survived the retry such as a key limit or
+  no credits, an attempt process that died without a preserved attempt,
+  an evaluation error) stops the run from starting attempts and
+  evaluations. The next ones would fail on the same machine and key,
+  and each costs money. Attempts already running finish normally. Find
+  the cause (rule 3: container limit, engine VM, open files, key limit),
+  fix it, re-run the broken attempts with `bench attempt … --force`
+  and the reason, then `bench run resume <id>`. Never resume without
+  a fix: that buys the same failure again. `--no-breaker` turns it
+  off, only on the user's say-so.
 - `bench status` stays the source of truth for the matrix as a whole.
   It lists running attempts with their activity and cost, evaluations
   in progress, and active `bench run`s.
