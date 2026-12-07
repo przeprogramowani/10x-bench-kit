@@ -178,9 +178,13 @@ function parseArgs(args: string[]): Options | null {
  * Przejściowa awaria providera (HTTP 5xx / rate limit) daje `agent exit 1`
  * po ~sekundzie i pustą próbę — sygnał jest w agent.log, więc podnosimy go
  * do attempt.json zamiast kazać triage'owi czytać logi.
+ *
+ * Także brak środków (HTTP 402, wyczerpany limit klucza OpenRouter —
+ * "This request requires more credits"): próba urywa się w połowie, a bez
+ * tego wzorca szła do oceny jako FAIL modelu z niedokończonym diffem.
  */
 const PROVIDER_ERROR_PATTERN =
-  /rate.?limit|overloaded|internal server error|bad gateway|service unavailable|(?:status(?: code)?|HTTP)[ :]*(?:429|5\d\d)\b/i;
+  /rate.?limit|overloaded|internal server error|bad gateway|service unavailable|requires more credits|insufficient (?:credits|funds|balance|quota)|payment required|exceeded your current quota|(?:status(?: code)?|HTTP)[ :]*(?:402|429|5\d\d)\b/i;
 
 function detectProviderError(
   trialDir: string,
