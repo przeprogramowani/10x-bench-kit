@@ -19,7 +19,7 @@
  *
  * Użycie: bench doctor [--offline] [--json] [--warm] [--engine docker|podman] [--root <dir>]
  */
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statfsSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statfsSync, statSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -122,6 +122,9 @@ export async function doctorCommand(args: string[]): Promise<number> {
 
   // --- node ---
   checks.push(nodeCheck());
+
+  // --- końce linii (Windows: core.autocrlf=true → `bash\r` w kontenerze) ---
+  checks.push(lineEndingsCheck(root));
 
   // --- zależności runnera ---
   const runnerModules = join(root, ".bench-kit", "runner", "node_modules");
@@ -374,6 +377,56 @@ export function nodeCheck(version: string = process.versions.node): CheckResult 
         detail: `v${version}`,
         fix: `zainstaluj node >= ${MIN_NODE_MAJOR} (engines runnera; ta sama wersja co w obrazie prób)`,
       };
+}
+
+export interface LineEndingsState {
+  /** Treść .bench-kit/docker/trial.sh albo null, gdy pliku nie ma. */
+  trialSh: string | null;
+  /** Wynik `git config core.autocrlf` w instancji ("" gdy nieustawione). */
+  autocrlf: string;
+  /** Czy .gitattributes instancji wymusza LF (`eol=lf`). */
+  gitattributesLf: boolean;
+}
+
+function readLineEndingsState(root: string): LineEndingsState {
+  const trialPath = join(root, ".bench-kit", "docker", "trial.sh");
+  const attrsPath = join(root, ".gitattributes");
+  const autocrlf = spawnSync("git", ["-C", root, "config", "core.autocrlf"], { encoding: "utf8", timeout: 10_000 });
+  return {
+    trialSh: existsSync(trialPath) ? readFileSync(trialPath, "utf8") : null,
+    autocrlf: autocrlf.status === 0 ? autocrlf.stdout.trim().toLowerCase() : "",
+    gitattributesLf: existsSync(attrsPath) && /\beol=lf\b/.test(readFileSync(attrsPath, "utf8")),
+  };
+}
+
+/**
+ * Skrypty kontenera muszą mieć LF. Git for Windows ma domyślnie
+ * `core.autocrlf=true`: bez `.gitattributes` z `eol=lf` checkout instancji
+ * zapisuje trial.sh z CRLF, obraz bazowy dostaje go w tej postaci, a każda
+ * próba kończy się po kilku sekundach `/usr/bin/env: 'bash\r'` jako awaria
+ * infrastruktury.
+ */
+export function lineEndingsCheck(root: string, state: LineEndingsState = readLineEndingsState(root)): CheckResult {
+  const name = "końce linii (LF)";
+  if (state.trialSh !== null && state.trialSh.includes("\r\n")) {
+    return {
+      name,
+      status: "BRAK",
+      detail: `.bench-kit/docker/trial.sh ma CRLF (core.autocrlf=${state.autocrlf || "nieustawione"}) — każda próba padnie na \`bash\\r\``,
+      fix:
+        "dodaj .gitattributes z `* text=auto eol=lf` (jest w template'cie, `10x bench-kit update`), " +
+        "przepisz pliki: `git checkout -- .bench-kit evaluation-pool`, potem usuń obrazy `bench-base*` i `bench-task-*` (zbudowane z CRLF)",
+    };
+  }
+  if (state.autocrlf === "true" && !state.gitattributesLf) {
+    return {
+      name,
+      status: "WARN",
+      detail: "core.autocrlf=true, a .gitattributes instancji nie wymusza LF — następny checkout może zapisać skrypty kontenera z CRLF",
+      fix: "dodaj .gitattributes z `* text=auto eol=lf` (`10x bench-kit update` przynosi go z template'u)",
+    };
+  }
+  return { name, status: "OK", detail: state.gitattributesLf ? ".gitattributes wymusza LF" : "skrypty kontenera z LF" };
 }
 
 /**

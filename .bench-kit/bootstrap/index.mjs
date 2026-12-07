@@ -172,16 +172,31 @@ Release notes: ${(templateSource || "https://github.com/przeprogramowani/10x-ben
  * pożycza pakiet `yaml` z `.bench-kit/runner/node_modules`. Porażka
  * degraduje do warninga, nigdy nie blokuje.
  */
+/**
+ * Komenda `npm ci` dla spawnSync. Na Windowsie `npm` to `npm.cmd`: spawnSync
+ * bez powłoki kończy się ENOENT, a plików .cmd Node nie uruchamia bez
+ * `shell` (CVE-2024-27980). Stała komenda jako jeden string — bez argumentów
+ * z zewnątrz i bez ostrzeżenia DEP0190 (args + shell: true).
+ */
+export function npmCiCommand(platform = process.platform) {
+  return platform === "win32"
+    ? { command: "npm ci --no-audit --no-fund", args: [], shell: true }
+    : { command: "npm", args: ["ci", "--no-audit", "--no-fund"], shell: false };
+}
+
 function installRunnerDependencies(targetDir) {
   const runnerDir = join(targetDir, ".bench-kit", "runner");
   if (!existsSync(join(runnerDir, "package.json"))) return "skipped";
   log("instaluję zależności runnera (npm ci w .bench-kit/runner)");
-  const result = spawnSync("npm", ["ci", "--no-audit", "--no-fund"], {
+  const npm = npmCiCommand();
+  const result = spawnSync(npm.command, npm.args, {
     cwd: runnerDir,
     encoding: "utf8",
+    shell: npm.shell,
   });
   if (result.status !== 0) {
-    log(`npm ci padło (${(result.stderr ?? "").trim().split("\n").pop() ?? ""})`);
+    const reason = result.error?.message ?? (result.stderr ?? "").trim().split("\n").pop() ?? "";
+    log(`npm ci padło (${reason})`);
     return "failed";
   }
   return "installed";

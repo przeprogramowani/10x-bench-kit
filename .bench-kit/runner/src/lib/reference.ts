@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { containerFailureMessage, depsCacheArgs, must, removeTree, resourceLimitArgs, sh } from "./containers.ts";
-import { fetchPin } from "./pin-source.ts";
+import { fetchPin, initWorkspace } from "./pin-source.ts";
 import { readYamlFile } from "./instance.ts";
 import { CheckFileSchema } from "../schemas/check.ts";
 
@@ -69,7 +69,7 @@ function populateStartWorkspace(
   contextPolicy: ContextFilesPolicy,
   localClone: string | null,
 ): void {
-  must("git", ["init", "-q", workspace], "git init workspace referencyjnego");
+  initWorkspace(workspace, "git init workspace referencyjnego");
   fetchPin(workspace, repoUrl, commit, localClone, `fetch pinowanego commita ${commit.slice(0, 12)}…`);
   must("git", ["-C", workspace, "checkout", "-q", commit], "checkout pinowanego commita");
 
