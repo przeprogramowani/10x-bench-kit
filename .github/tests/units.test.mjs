@@ -135,9 +135,12 @@ test("analytics: parser backlogu zgodny z runnerem (pierwsze wystąpienie, konty
     "## a\n- **Class**: feature\n- **Class**: anchor\n- **Human time**: ~45-60 min (estimated)\n\n" +
       "## b\n- **Class**:\n  bugfix — scoped\n\n## c\n- **Time limit**: 30 min\n",
   );
-  assert.deepEqual(meta.get("a"), { class: "feature" });
-  assert.deepEqual(meta.get("b"), { class: "bugfix" });
-  assert.deepEqual(meta.get("c"), { class: null });
+  assert.deepEqual(meta.get("a"), { class: "feature", reference: null });
+  assert.deepEqual(meta.get("b"), { class: "bugfix", reference: null });
+  assert.deepEqual(meta.get("c"), { class: null, reference: null });
+  // Reference: SHA zmergowanej zmiany — bench-analysis porównuje z nią rozmiar diffu prób.
+  const withRef = parseBacklogMeta("## d\n- **Class**: bugfix\n- **Reference**: 1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b (PR #12)\n");
+  assert.equal(withRef.get("d").reference, "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b");
 });
 
 test("attempt path: surowe id modelu → katalog komórki; brak → lista istniejących prób", async () => {
@@ -841,4 +844,29 @@ test("node 26: doctor, engines runnera i obraz prób mówią tę samą wersję",
     const versions = [...readFileSync(join(ROOT, workflow), "utf8").matchAll(/node-version: (\d+)/g)].map((m) => Number(m[1]));
     assert.ok(versions.length > 0 && versions.every((v) => v === MIN_NODE_MAJOR), workflow);
   }
+});
+
+test("funds: dostępne = min(limit klucza, kredyty konta); odmowa poniżej projekcji, ostrzeżenie bez zapasu, nieznane nie blokuje", async () => {
+  const { openRouterFunds, fundsVerdict, usesOpenRouter } = await lib("funds.ts");
+  const fake = (key, credits) => async (url) => ({ ok: true, json: async () => ({ data: url.endsWith("/key") ? key : credits }) });
+  // Wyczerpany limit klucza przy pieniądzach na koncie (HTTP 402 w połowie biegu) → odmowa.
+  const exhausted = await openRouterFunds("k", fake({ limit: 50, usage: 50.08, limit_remaining: 0 }, { total_credits: 470, total_usage: 447.45 }));
+  assert.equal(exhausted.available, 0);
+  assert.equal(fundsVerdict(exhausted, 1.41).level, "refuse");
+  assert.match(fundsVerdict(exhausted, 1.41).message, /limit klucza/);
+  // Klucz bez limitu: decyduje konto.
+  const account = await openRouterFunds("k", fake({ limit: null, usage: 5 }, { total_credits: 100, total_usage: 90 }));
+  assert.equal(account.available, 10);
+  assert.equal(fundsVerdict(account, 9).level, "warn");
+  assert.match(fundsVerdict(account, 9).message, /doładuj konto/);
+  assert.equal(fundsVerdict(account, 5).level, "ok");
+  // Sieć leży: ostrzeżenie, nigdy blokada.
+  const offline = await openRouterFunds("k", async () => {
+    throw new Error("offline");
+  });
+  assert.equal(offline.available, null);
+  assert.equal(fundsVerdict(offline, 100).level, "warn");
+  // Tylko modele płacące kluczem OpenRouter uruchamiają kontrolę.
+  assert.equal(usesOpenRouter(["openrouter/openai/gpt-6.1-sol"]), true);
+  assert.equal(usesOpenRouter(["claude-code:claude-sonnet-5-5"]), false);
 });
