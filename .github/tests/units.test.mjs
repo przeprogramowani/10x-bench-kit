@@ -826,6 +826,56 @@ test("bench run: odmowa z powodu SZACUNKU mówi, jak dojść do projekcji z fakt
   assert.match(over.stderr, /z `--trials 1` \(3 prób, projekcja ~\$2\.10 — mieści się w budżecie\)/);
 });
 
+test("doctor: końce linii — CRLF w trial.sh to BRAK, autocrlf bez .gitattributes to WARN", async () => {
+  const { lineEndingsCheck } = await command("doctor.ts");
+  const crlf = lineEndingsCheck("/x", { trialSh: "#!/usr/bin/env bash\r\necho\r\n", autocrlf: "true", gitattributesLf: false });
+  assert.equal(crlf.status, "BRAK");
+  assert.match(crlf.detail, /bash\\r/);
+  assert.match(crlf.fix, /eol=lf/);
+  const risky = lineEndingsCheck("/x", { trialSh: "#!/usr/bin/env bash\necho\n", autocrlf: "true", gitattributesLf: false });
+  assert.equal(risky.status, "WARN");
+  assert.equal(lineEndingsCheck("/x", { trialSh: "#!/usr/bin/env bash\n", autocrlf: "true", gitattributesLf: true }).status, "OK");
+  assert.equal(lineEndingsCheck("/x", { trialSh: null, autocrlf: "", gitattributesLf: false }).status, "OK");
+  // Template sam niesie .gitattributes z LF, a update synchronizuje go do instancji.
+  assert.match(readFileSync(join(ROOT, ".gitattributes"), "utf8"), /^\* text=auto eol=lf$/m);
+  const { SHARED_ROOT_FILES } = await import(join(ROOT, ".bench-kit", "bootstrap", "zones.mjs"));
+  assert.ok(SHARED_ROOT_FILES.includes(".gitattributes"));
+});
+
+test("workspace prób: core.autocrlf=false wygrywa z autocrlf hosta (checkout zostawia LF)", async () => {
+  const { initWorkspace } = await lib("pin-source.ts");
+  const base = tempDir("bench-crlf-");
+  const src = join(base, "src");
+  execFileSync("git", ["init", "-q", src]);
+  writeFileSync(join(src, "run.sh"), "#!/usr/bin/env bash\necho ok\n");
+  execFileSync("git", ["-C", src, "add", "."]);
+  execFileSync("git", ["-C", src, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x"]);
+  const sha = execFileSync("git", ["-C", src, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+  const ws = join(base, "ws");
+  initWorkspace(ws, "test");
+  assert.equal(execFileSync("git", ["-C", ws, "config", "--local", "core.autocrlf"], { encoding: "utf8" }).trim(), "false");
+  // Symulacja Git for Windows: globalne (~/.gitconfig) autocrlf=true nie przebija lokalnego false.
+  const home = join(base, "home");
+  mkdirSync(home);
+  writeFileSync(join(home, ".gitconfig"), "[core]\n\tautocrlf = true\n");
+  const env = { ...process.env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config") };
+  execFileSync("git", ["-C", ws, "fetch", "-q", src, sha], { env });
+  execFileSync("git", ["-C", ws, "checkout", "-q", sha], { env });
+  assert.equal(readFileSync(join(ws, "run.sh"), "utf8"), "#!/usr/bin/env bash\necho ok\n");
+});
+
+test("bootstrap: npm ci na Windowsie przez powłokę (npm.cmd), gdzie indziej bez", async () => {
+  const { npmCiCommand } = await import(join(ROOT, ".bench-kit", "bootstrap", "index.mjs"));
+  const win = npmCiCommand("win32");
+  assert.equal(win.shell, true);
+  assert.deepEqual(win.args, []);
+  assert.match(win.command, /^npm ci /);
+  const posix = npmCiCommand("linux");
+  assert.equal(posix.shell, false);
+  assert.equal(posix.command, "npm");
+  assert.deepEqual(posix.args, ["ci", "--no-audit", "--no-fund"]);
+});
+
 test("node 26: doctor, engines runnera i obraz prób mówią tę samą wersję", async () => {
   const { nodeCheck, MIN_NODE_MAJOR } = await command("doctor.ts");
   assert.equal(MIN_NODE_MAJOR, 26);

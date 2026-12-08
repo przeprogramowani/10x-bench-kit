@@ -27,7 +27,7 @@ import { join, sep } from "node:path";
 // dostaje własne README z bootstrapu, a notatki wydań są pod linkiem w nim.
 export const TEMPLATE_ONLY_PATHS = [".github", "benchkit.png", "docs", "todo.md", "README.md", "CHANGELOG.md"];
 
-export const SHARED_ROOT_FILES = ["AGENTS.md"];
+export const SHARED_ROOT_FILES = ["AGENTS.md", ".gitattributes"];
 
 /** True, gdy `relPosix` jest wpisem template-only (lub leży w nim). */
 export function isTemplateOnly(relPosix) {
