@@ -7,7 +7,9 @@
 # dopiero na etapie `bench evaluate`, już bez agenta.
 #
 # Customizacja pod stack firmy (dodatkowe toolchainy, przeglądarki do e2e)
-# odbywa się skillem w instancji — przez obraz pochodny FROM tego obrazu,
+# odbywa się w instancji — opcjonalnym environment/Dockerfile
+# (`ARG BENCH_BASE` + `FROM ${BENCH_BASE}`), który runner buduje na tym
+# obrazie (lib/containers.ts, procedura: skill bench-status, ENVIRONMENT.md),
 # nie przez edycję tego pliku.
 
 FROM node:26-bookworm-slim

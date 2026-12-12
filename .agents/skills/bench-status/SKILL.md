@@ -90,7 +90,11 @@ Run `bench doctor`. List each missing prerequisite with its fix. Resolve
 profile names in `defaults.models` through `model_profiles` before naming
 the provider key. Check the API judge separately, plus `BASE_REPO_TOKEN`
 for a private base repo reached over HTTPS. Key presence cannot prove a
-positive balance.
+positive balance. Online, doctor checks the OpenRouter key limit and
+account credits for resolved OpenRouter models and the API judge.
+Report unknown funds as a warning. A low balance flagged by doctor is
+a readiness issue. The run compares available funds with the projected
+OpenRouter share of trial spend. Never bypass that check automatically.
 
 A default `auth: subscription` profile makes doctor report a blocker
 even if validation accepts the configuration. Explain that native Claude
@@ -136,6 +140,11 @@ Gaps:
 - **Shallow clone** (`git -C .repos/<name> rev-parse
   --is-shallow-repository` → `true`, older init or `--shallow`):
   `git -C .repos/<name> fetch --unshallow` — PR mining reads history.
+- **Toolchain beyond Node** (Go, Python, Java… — `go.mod`,
+  `pyproject.toml` and the like in the clone): the trials need it in
+  the image, never on this machine. Draft `environment/Dockerfile`
+  per ENVIRONMENT.md (versions from the repo's CI) and warm it in the
+  background. JS/TS-only repo: nothing to do.
 
 ### 3. Models and judge — confirm once
 

@@ -84,6 +84,12 @@ The budget uses estimated incremental spend (`paid_usd`). Comparable
 `cost_usd` drives cost per pass. Judge charges and fixed plan fees are
 outside the trial budget. A missing paid estimate blocks a capped plan.
 
+For OpenRouter, the runner also checks the remaining key limit and
+account credits against projected OpenRouter trial spend. It warns if
+the balance is unavailable. An OpenRouter judge also needs funds.
+If an infrastructure or provider failure pauses the queue, ask the agent
+to inspect the cause before resuming.
+
 ## Get started
 
 You need [10xCLI](https://github.com/przeprogramowani/10x-cli), an AI coding
@@ -191,7 +197,8 @@ comparability.
 
 A result keeps its profile name in `model` and its resolved model and auth
 in `identity`. Results from before profiles use the original API model ID.
-Compare reliability first, then API-equivalent cost per pass. Session time
+Compare reliability first, then the quality of passing work, then
+API-equivalent cost per pass. Session time
 excludes queue waits and judging. Unknown cost stays unknown even when a
 legacy result stores a zero placeholder with `cost_source: null`.
 

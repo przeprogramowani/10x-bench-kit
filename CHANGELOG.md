@@ -6,6 +6,19 @@ porównywalności wyników — dashboard nie miesza wyników sprzed i po takim
 release. Zmiany łamiące schemat `task.yaml` lub `bench.config.yaml` zawsze
 są `[scoring-breaking]` i wymagają noty migracyjnej.
 
+## 0.44.0 — 2026-12-12
+
+**Środki dostawcy, awarie środowiska i jakość zaliczonych prób.**
+Neutralny — bez zmian bramki zaliczenia, stempli ery i formatu prób.
+
+- Runner sprawdza limit klucza i kredyty OpenRouter dla wybranych tras
+  i sędziego. Przy awarii środowiska wstrzymuje zlecanie do wznowienia.
+- Opcjonalny obraz instancji, cache Go i wykrywanie zawieszenia CLI
+  ułatwiają pomiary w dużych repozytoriach.
+- Analiza porównuje skuteczność, jakość zaliczonych prac i koszt API.
+  Zachowuje osobną kwotę wydatków. Zmiana istniejącej rubryki wymaga
+  nowej wersji i ponownej oceny zachowanych prób.
+
 ## 0.43.0 — 2026-12-12
 
 **Profile modeli i rozliczenia prób.** Neutralny — scoring, próg

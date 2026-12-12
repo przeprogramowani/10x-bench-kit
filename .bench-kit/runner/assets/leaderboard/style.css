@@ -208,3 +208,5 @@ td.muted { color: var(--ink-muted); }
 .crit-legend dd { margin: 2px 0 0; font-size: 12.5px; line-height: 1.5; color: var(--ink-2); text-wrap: pretty; }
 .crit-legend dd[data-tip] { cursor: help; }
 .crit code { font-family: ui-monospace, monospace; font-size: 11px; }
+.qlist { margin: 6px 0 0; padding-left: 18px; font-size: 12.5px; line-height: 1.55; color: var(--ink-2); }
+.qlist li { margin-bottom: 8px; }

@@ -171,8 +171,8 @@ whole live plan without falling back to an API key. Keep API routes in
 \`defaults.models\` for live runs.
 
 The budget tracks incremental trial spend (\`paid_usd\`). API charges may be
-estimates. **bench-analysis** compares reliability and API-equivalent cost
-(\`cost_usd\`) per pass. Judge charges are separate.
+estimates. **bench-analysis** compares reliability, quality of passing work
+and API-equivalent cost (\`cost_usd\`) per pass. Judge charges are separate.
 
 ## What lives where
 

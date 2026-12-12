@@ -135,9 +135,12 @@ test("analytics: parser backlogu zgodny z runnerem (pierwsze wystąpienie, konty
     "## a\n- **Class**: feature\n- **Class**: anchor\n- **Human time**: ~45-60 min (estimated)\n\n" +
       "## b\n- **Class**:\n  bugfix — scoped\n\n## c\n- **Time limit**: 30 min\n",
   );
-  assert.deepEqual(meta.get("a"), { class: "feature" });
-  assert.deepEqual(meta.get("b"), { class: "bugfix" });
-  assert.deepEqual(meta.get("c"), { class: null });
+  assert.deepEqual(meta.get("a"), { class: "feature", reference: null });
+  assert.deepEqual(meta.get("b"), { class: "bugfix", reference: null });
+  assert.deepEqual(meta.get("c"), { class: null, reference: null });
+  // Reference: SHA zmergowanej zmiany — bench-analysis porównuje z nią rozmiar diffu prób.
+  const withRef = parseBacklogMeta("## d\n- **Class**: bugfix\n- **Reference**: 1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b (PR #12)\n");
+  assert.equal(withRef.get("d").reference, "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b");
 });
 
 test("attempt path: surowe id modelu → katalog komórki; brak → lista istniejących prób", async () => {
@@ -893,6 +896,31 @@ test("node 26: doctor, engines runnera i obraz prób mówią tę samą wersję",
   }
 });
 
+test("funds: dostępne = min(limit klucza, kredyty konta); odmowa poniżej projekcji, ostrzeżenie bez zapasu, nieznane nie blokuje", async () => {
+  const { openRouterFunds, fundsVerdict, usesOpenRouter } = await lib("funds.ts");
+  const fake = (key, credits) => async (url) => ({ ok: true, json: async () => ({ data: url.endsWith("/key") ? key : credits }) });
+  // Wyczerpany limit klucza przy pieniądzach na koncie (HTTP 402 w połowie biegu) → odmowa.
+  const exhausted = await openRouterFunds("k", fake({ limit: 50, usage: 50.08, limit_remaining: 0 }, { total_credits: 470, total_usage: 447.45 }));
+  assert.equal(exhausted.available, 0);
+  assert.equal(fundsVerdict(exhausted, 1.41).level, "refuse");
+  assert.match(fundsVerdict(exhausted, 1.41).message, /limit klucza/);
+  // Klucz bez limitu: decyduje konto.
+  const account = await openRouterFunds("k", fake({ limit: null, usage: 5 }, { total_credits: 100, total_usage: 90 }));
+  assert.equal(account.available, 10);
+  assert.equal(fundsVerdict(account, 9).level, "warn");
+  assert.match(fundsVerdict(account, 9).message, /doładuj konto/);
+  assert.equal(fundsVerdict(account, 5).level, "ok");
+  // Sieć leży: ostrzeżenie, nigdy blokada.
+  const offline = await openRouterFunds("k", async () => {
+    throw new Error("offline");
+  });
+  assert.equal(offline.available, null);
+  assert.equal(fundsVerdict(offline, 100).level, "warn");
+  // Tylko modele płacące kluczem OpenRouter uruchamiają kontrolę.
+  assert.equal(usesOpenRouter(["openrouter/openai/gpt-6.1-sol"]), true);
+  assert.equal(usesOpenRouter(["claude-code:claude-sonnet-5-5"]), false);
+});
+
 test("profiles: explicit auth, isolated credentials, stable identity and native subscriptions only", async () => {
   const { BenchConfigSchema } = await import("../../.bench-kit/runner/src/schemas/config.ts");
   const { resolveModel, trialEnvNames, checkIdentity } = await lib("harness.ts");
@@ -992,6 +1020,7 @@ test("report and analysis keep paid spend separate from cost per pass", () => {
   const summary = JSON.parse(execFileSync(process.execPath, [join(ROOT, ".agents/skills/bench-analysis/summarize.mjs"), "--root", root]));
   assert.equal(summary.total_paid_usd, 1.2);
   assert.equal(summary.total_spend_usd, 2.4);
+  assert.deepEqual(summary.quality.models.map(m => [m.model, m.cost_per_pass_mean]), [["key", 1.2], ["plus", 1.2]]);
   for (const row of summary.tasks[0].models) {
     assert.equal(row.expected_cost_per_pass, 1.2);
     assert.equal(row.mean_duration_s, 90);
@@ -1138,4 +1167,43 @@ test("host can finalize read-only Docker metrics without mutating the adapter fi
   assert.equal(saved.duration_s, 90);
   assert.equal(JSON.parse(readFileSync(original)).paid_usd, undefined);
   assert.equal(readdirSync(dir).length, 2);
+});
+
+test("funds: profile IDs resolve before checking the provider share of a mixed plan", async () => {
+  const { openRouterProjection, fundsVerdict } = await lib("funds.ts");
+  const { resolveModel } = await lib("harness.ts");
+  const config = { model_profiles: {
+    routed: { model: "codex:openrouter/openai/gpt", auth: "api_key" },
+    direct: { model: "codex:gpt", auth: "api_key" },
+    sub: { model: "codex:gpt", auth: "subscription" },
+  } };
+  const job = (model, projected_usd) => ({ model, identity: resolveModel(model, config).identity, projected_usd });
+  const native = [job("direct", 10), job("sub", 0)];
+  assert.equal(openRouterProjection(native, null), null);
+  assert.equal(openRouterProjection(native, "anthropic/claude"), null);
+  assert.equal(openRouterProjection(native, "openrouter/google/judge"), 0);
+  const jobs = [...native, job("routed", 0.5), job("openrouter/a/b", 0.25)];
+  const share = openRouterProjection(jobs, null);
+  assert.equal(share, 0.75);
+  const funds = { available: 1, key_remaining: null, key_limit: null, account_remaining: 1, notes: [] };
+  assert.equal(fundsVerdict(funds, share).level, "ok");
+  assert.equal(fundsVerdict({ ...funds, available: 0.6 }, share).level, "refuse");
+  assert.equal(fundsVerdict({ ...funds, available: 0, account_remaining: 0 }, 0).level, "refuse");
+});
+
+test("resume checks profile identity before clearing the environment breaker", async () => {
+  const root = planInstance();
+  const { ensureRunDir, writeRun, readRun } = await lib("queue.ts");
+  const id = "r-20261212-120000-test";
+  ensureRunDir(root, id);
+  const model = "openrouter/openai/gpt-6.1-sol";
+  const run = { id, status: "paused", updated_at: "2020-01-01T00:00:00Z", host: "other",
+    breaker: { job: "failed", reason: "HTTP 402", kind: "attempt" },
+    jobs: [{ phase: "queued", model, identity: { model: "codex:other", auth: "api_key" } }],
+  };
+  writeRun(root, run);
+  const result = benchCli(["run", "resume", id, "--root", root]);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /nową nazwę profilu/);
+  assert.deepEqual(readRun(root, id), run);
 });

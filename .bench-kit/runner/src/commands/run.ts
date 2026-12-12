@@ -6,7 +6,8 @@ import { resolveModel, checkIdentity, subscriptionBlock } from "../lib/harness.t
  * w tle, jeden proces-dziecko na próbę, ocena każdej próby zaraz po niej.
  *
  *   bench run [--tasks x,y] [--models a,b] [--trials n] [--parallel n]
- *             [--eval-parallel n] [--max-cost <usd>] [--no-evaluate]
+ *             [--eval-parallel n] [--max-cost <usd>] [--no-evaluate] [--no-breaker]
+ *             [--no-funds-check]
  *             [--foreground] [--dry-run] [--engine docker|podman] [--root <dir>]
  *   bench run status [<id>] [--json] [--watch [--interval <s>]]
  *   bench run list
@@ -15,6 +16,9 @@ import { resolveModel, checkIdentity, subscriptionBlock } from "../lib/harness.t
  * Start: plan i projekcja kosztu (`bench attempt --plan-out`), bramka
  * budżetu PRZED wydaniem pieniędzy (projekcja > budżet = odmowa), potem
  * supervisor odłączony od terminala — komenda wraca od razu z id biegu.
+ * Druga bramka: środki u dostawcy (lib/funds.ts — limit klucza i kredyty
+ * konta OpenRouter) mniejsze niż projekcja = odmowa (kod 3), bo bieg
+ * urwałby się w połowie na HTTP 402; `--no-funds-check` ją pomija.
  * `--dry-run` kończy na planie i projekcji: nic nie startuje, nic nie
  * kosztuje; kod 0, gdy bieg zmieściłby się w budżecie, 3, gdy nie.
  *
@@ -29,6 +33,13 @@ import { resolveModel, checkIdentity, subscriptionBlock } from "../lib/harness.t
  *   mieści, czeka w kolejce z powodem widocznym w `bench run status`,
  * - budżet liczony na żywo (koszt zakończonych + puls prób w toku):
  *   przekroczenie zatrzymuje zlecanie I próby w toku (stop.json),
+ * - bezpiecznik środowiska: pierwsza awaria, która nie jest wynikiem
+ *   modelu (infra_failure, kill sygnałem/OOM, provider_error po retry —
+ *   limit klucza, brak kredytów —, proces próby bez zachowanej próby,
+ *   błąd oceny), wstrzymuje zlecanie prób i ocen: kolejne na tej samej
+ *   maszynie i kluczu zawiodłyby tak samo, a każda kosztuje. Próby w toku
+ *   kończą się normalnie; po usunięciu przyczyny `bench run resume <id>`
+ *   (`--no-breaker` wyłącza),
  * - polecenia pause / resume / cancel przez control.json; SIGINT/SIGTERM
  *   supervisora = cancel.
  *
@@ -74,6 +85,7 @@ import {
   type RunStatus,
 } from "../lib/queue.ts";
 import type { PlanOut } from "./attempt.ts";
+import { fundsVerdict, openRouterFunds, openRouterProjection, type FundsVerdict } from "../lib/funds.ts";
 
 const TICK_MS = 2_000;
 /** Pamięć maszyny silnika próbkujemy rzadziej niż tick — `stats` trwa sekundy. */
@@ -93,6 +105,8 @@ interface StartOptions {
   evalParallel: number | null;
   maxCost: number | null;
   evaluate: boolean;
+  breaker: boolean;
+  fundsCheck: boolean;
   foreground: boolean;
   dryRun: boolean;
   engine: string | null;
@@ -101,7 +115,7 @@ interface StartOptions {
 
 const USAGE = [
   "usage: bench run [--tasks x,y] [--models a,b] [--trials n] [--parallel n] [--eval-parallel n]",
-  "                 [--max-cost <usd>] [--no-evaluate] [--foreground] [--dry-run]",
+  "                 [--max-cost <usd>] [--no-evaluate] [--no-breaker] [--no-funds-check] [--foreground] [--dry-run]",
   "                 [--engine docker|podman] [--root <dir>]",
   "       bench run status [<id>] [--json] [--watch [--interval <s>]] [--root <dir>]",
   "       bench run list [--root <dir>]",
@@ -123,6 +137,8 @@ function parseStart(args: string[]): StartOptions | null {
     evalParallel: null,
     maxCost: null,
     evaluate: true,
+    breaker: true,
+    fundsCheck: true,
     foreground: false,
     dryRun: false,
     engine: null,
@@ -138,6 +154,8 @@ function parseStart(args: string[]): StartOptions | null {
     else if (arg === "--eval-parallel") opts.evalParallel = Number(value());
     else if (arg === "--max-cost") opts.maxCost = Number(value());
     else if (arg === "--no-evaluate") opts.evaluate = false;
+    else if (arg === "--no-breaker") opts.breaker = false;
+    else if (arg === "--no-funds-check") opts.fundsCheck = false;
     else if (arg === "--foreground") opts.foreground = true;
     else if (arg === "--dry-run") opts.dryRun = true;
     else if (arg === "--engine") opts.engine = value() ?? null;
@@ -212,8 +230,24 @@ async function start(root: string, opts: StartOptions): Promise<number> {
   }
   for (const job of plan.jobs) checkIdentity(resolveModel(job.model, config), job);
   const planningOnly = plan.jobs.some(j => subscriptionBlock(resolveModel(j.model, config)) !== null);
+  if (planningOnly && !opts.dryRun) {
+    rmSync(dir, { recursive: true, force: true });
+    throw new Error("subscription: tylko --dry-run. Wybierz profile api_key przez --models.");
+  }
+  let funds: FundsVerdict | null = null;
+  const exposure = openRouterProjection(plan.jobs, opts.evaluate ? config.judge.model : null);
+  if (opts.fundsCheck && exposure !== null && process.env.OPENROUTER_API_KEY) {
+    funds = fundsVerdict(await openRouterFunds(process.env.OPENROUTER_API_KEY), exposure);
+    if (funds.level === "refuse") {
+      rmSync(dir, { recursive: true, force: true });
+      console.error(`error: ${funds.message} — nic nie wystartowało`);
+      return 3;
+    }
+    if (funds.level === "warn") console.error(`uwaga: ${funds.message}`);
+  }
   if (opts.dryRun) {
     rmSync(dir, { recursive: true, force: true });
+    if (funds?.level === "ok") console.log(funds.message);
     console.log(
       `bench run --dry-run: ${plan.jobs.length} prób(y), projekcja ~$${plan.projected_usd.toFixed(2)}` +
         (plan.budget_usd !== null ? ` / budżet $${plan.budget_usd} — mieści się w budżecie` : " (bez budżetu)") +
@@ -223,10 +257,6 @@ async function start(root: string, opts: StartOptions): Promise<number> {
   }
 
   const now = new Date().toISOString();
-  if (planningOnly) {
-    rmSync(dir, { recursive: true, force: true });
-    throw new Error("subscription: tylko --dry-run. Wybierz profile api_key przez --models.");
-  }
   const jobs: Job[] = dispatchOrder(plan.jobs).map((j) => ({
     id: jobId(j.task, j.model, j.trial),
     task: j.task,
@@ -267,6 +297,7 @@ async function start(root: string, opts: StartOptions): Promise<number> {
       parallel: opts.parallel ?? config.defaults.parallel,
       eval_parallel: opts.evalParallel ?? DEFAULT_EVAL_PARALLEL,
       evaluate: opts.evaluate,
+      breaker: opts.breaker,
       budget_usd: plan.budget_usd,
       engine: opts.engine,
     },
@@ -276,7 +307,7 @@ async function start(root: string, opts: StartOptions): Promise<number> {
     jobs,
   };
   writeRun(root, run);
-  appendEvent(root, id, { event: "created", jobs: jobs.length, projected_usd: plan.projected_usd, budget_usd: plan.budget_usd });
+  appendEvent(root, id, { event: "created", jobs: jobs.length, projected_usd: plan.projected_usd, budget_usd: plan.budget_usd, ...(funds ? { funds: funds.message } : {}) });
 
   if (opts.foreground) return supervise(root, id);
   launchSupervisor(root, id);
@@ -403,6 +434,28 @@ async function supervise(root: string, id: string): Promise<number> {
     }
   }
 
+  /**
+   * Bezpiecznik środowiska: awaria, która nie jest wynikiem modelu, wstrzymuje
+   * zlecanie (pauza do `bench run resume`). Pierwsza wygrywa — późniejsze
+   * awarie prób, które były już w toku, trafiają tylko do zdarzeń.
+   */
+  const tripBreaker = (job: Job, kind: "attempt" | "evaluate", reason: string) => {
+    if (run.options.breaker === false) return;
+    if (run.breaker) {
+      event({ job: job.id, event: "breaker-again", kind, reason });
+      return;
+    }
+    if (run.status === "cancelling" || TERMINAL_PHASES.includes(run.status as JobPhase)) return;
+    run.breaker = { at: new Date().toISOString(), job: job.id, kind, reason };
+    run.status = "paused";
+    event({ event: "breaker", job: job.id, kind, reason });
+    say(
+      `BEZPIECZNIK: ${job.task} × ${job.model} × próba ${job.trial} — ${reason}. ` +
+        `Nowe próby i oceny nie startują (próby w toku kończą się normalnie); ` +
+        `po usunięciu przyczyny: bench run resume ${id}`,
+    );
+  };
+
   /** Zachowana próba (attempt.json) → koszt, potem ocena albo powód porażki. */
   const attemptFinished = (job: Job) => {
     const attempt = readJson(join(abs(job), "attempt.json"));
@@ -428,17 +481,17 @@ async function supervise(root: string, id: string): Promise<number> {
       // Zatrzymana na żądanie (cancel / budżet) — nie porażka próby; koszt i artefakty zostają.
       setPhase(job, "cancelled", `zatrzymana (${stopped.reason ?? "?"}) — artefakty częściowe zachowane, wyłączona z oceny`);
     } else if (attempt.infra_failure === true) {
-      setPhase(
-        job,
-        "failed",
+      const why =
         attempt.resource_kill === true
           ? `zabita sygnałem po retry (OOM?) — ${job.dir}/signal.json`
-          : `awaria infrastruktury — ${job.dir}/container.log`,
-      );
-    } else if (run.options.evaluate && run.status !== "cancelling") {
-      setPhase(job, "eval-queued");
+          : `awaria infrastruktury — ${job.dir}/container.log`;
+      setPhase(job, "failed", why);
+      tripBreaker(job, "attempt", why);
     } else {
-      setPhase(job, "done", run.options.evaluate ? "bez oceny (bieg anulowany) — bench evaluate --attempt " + job.dir : "bez oceny (--no-evaluate)");
+      if (attempt.provider_error === true)
+        tripBreaker(job, "attempt", `błąd dostawcy także po retry (limit/kredyty/429/5xx?) — ${job.dir}/agent.log`);
+      if (run.options.evaluate && run.status !== "cancelling") setPhase(job, "eval-queued");
+      else setPhase(job, "done", run.options.evaluate ? "bez oceny (bieg anulowany) — bench evaluate --attempt " + job.dir : "bez oceny (--no-evaluate)");
     }
     return true;
   };
@@ -542,6 +595,8 @@ async function supervise(root: string, id: string): Promise<number> {
       say("pauza — nowe próby nie startują, w toku kończą się normalnie");
     } else if (action === "resume" && run.status === "paused") {
       run.status = "running";
+      if (run.breaker) event({ event: "breaker-reset", was: run.breaker });
+      run.breaker = null;
       event({ event: "resumed" });
       say("wznowiono zlecanie");
     } else if (action === "cancel") {
@@ -559,6 +614,7 @@ async function supervise(root: string, id: string): Promise<number> {
           reapContainer(job);
           const why = tail(jobLog(root, id, job.id, "attempt"), /error:|BŁĄD|AWARIA|błąd runnera/) ?? "bez komunikatu";
           setPhase(job, "failed", `bench attempt zakończony (kod ${live.exit ?? "sygnał"}) bez zachowanej próby: ${why}`);
+          tripBreaker(job, "attempt", `proces próby bez zachowanej próby: ${why}`);
         }
       } else {
         const resultPath = join(root, "results", job.task, sanitize(job.model), `trial-${job.trial}`, "result.json");
@@ -570,7 +626,11 @@ async function supervise(root: string, id: string): Promise<number> {
         } else {
           const skip = tail(jobLog(root, id, job.id, "evaluate"), /^skip:/);
           if (skip && live.exit === 0) setPhase(job, "done", skip.replace(/^skip:\s*/, ""));
-          else setPhase(job, "failed", `ocena: ${tail(jobLog(root, id, job.id, "evaluate"), /BŁĄD|error:/) ?? `kod ${live.exit}`} — po naprawie: bench evaluate --attempt ${job.dir}`);
+          else {
+            const why = tail(jobLog(root, id, job.id, "evaluate"), /BŁĄD|error:/) ?? `kod ${live.exit}`;
+            setPhase(job, "failed", `ocena: ${why} — po naprawie: bench evaluate --attempt ${job.dir}`);
+            tripBreaker(job, "evaluate", `błąd oceny: ${why}`);
+          }
         }
       }
     }
@@ -590,6 +650,7 @@ async function supervise(root: string, id: string): Promise<number> {
         if (!marker || runningMarkerState(marker) === "stale") {
           reapContainer(job);
           setPhase(job, "failed", "proces bench attempt sprzed wznowienia zginął bez zachowanej próby");
+          tripBreaker(job, "attempt", "proces próby sprzed wznowienia zginął bez zachowanej próby");
         }
         continue;
       }
@@ -656,8 +717,8 @@ async function supervise(root: string, id: string): Promise<number> {
       }
     }
 
-    // Zlecanie ocen (osobna pula — sędzia API i kontenery guardów).
-    if (run.options.evaluate) {
+    // Zlecanie ocen (osobna pula — sędzia API i kontenery guardów); bezpiecznik wstrzymuje i je.
+    if (run.options.evaluate && !run.breaker) {
       for (const job of run.jobs) {
         if (job.phase !== "eval-queued") continue;
         if (run.jobs.filter((j) => j.phase === "evaluating").length >= run.options.eval_parallel) break;
@@ -719,6 +780,9 @@ export function renderRun(run: RunState, liveness: "alive" | "dead" | "finished"
       (run.stop_reason ? `; zatrzymany: ${run.stop_reason}` : "") +
       `; równolegle ${run.options.parallel} prób / ${run.options.eval_parallel} ocen`,
   );
+  if (run.breaker)
+    lines.push(`  BEZPIECZNIK (${ago(run.breaker.at)} temu, ${run.breaker.job}): ${run.breaker.reason} — ` +
+        (liveness === "finished" ? "bieg zakończony; po naprawie powtórz zepsute próby (bench attempt … --force) albo nowy bench run" : `po naprawie: bench run resume ${run.id}`));
   const rows = run.jobs.map((job) => ({
     job: `${job.task} × ${job.model}${job.identity && job.identity.model !== job.model ? " (" + job.identity.model + ", " + job.identity.auth + ")" : ""} × ${job.trial}`,
     phase: job.phase,
@@ -816,10 +880,20 @@ async function manageCommand(sub: "status" | "list" | "pause" | "resume" | "canc
       console.log(`bench run ${runId}: bieg już zakończony (${run.status}) — nowy: bench run`);
       return 0;
     }
-    if (sub === "resume" && liveness === "dead") {
+    if (sub === "resume") {
       const config = loadConfig(root);
       for (const job of run.jobs) {
         if (!TERMINAL_PHASES.includes(job.phase)) checkIdentity(resolveModel(job.model, config), job);
+      }
+    }
+    if (sub === "resume" && liveness === "dead") {
+      // Pauza (także z bezpiecznika) przetrwała śmierć supervisora — resume ją zdejmuje.
+      // Zdejmujemy ją w run.json przed startem — awaria odkryta przy odtwarzaniu stanu wyzwoli bezpiecznik od nowa.
+      if (run.status === "paused") {
+        if (run.breaker) appendEvent(root, runId, { event: "breaker-reset", was: run.breaker });
+        run.status = "running";
+        run.breaker = null;
+        writeRun(root, run);
       }
       launchSupervisor(root, runId);
       console.log(`bench run ${runId}: nowy supervisor odtwarza stan z dysku — bench run status ${runId}`);
@@ -856,6 +930,8 @@ async function manageCommand(sub: "status" | "list" | "pause" | "resume" | "canc
 
 function statusHint(run: RunState, liveness: "alive" | "dead" | "finished"): string {
   if (liveness === "dead") return `\nnastępny krok: bench run resume ${run.id} (próby w toku kończą się same; nowy supervisor odtworzy stan z dysku)`;
+  if (liveness === "alive" && run.breaker)
+    return `\nnastępny krok: bieg wstrzymany przez bezpiecznik — usuń przyczynę (${run.breaker.reason}), w razie potrzeby powtórz zepsute próby (bench attempt … --force), potem bench run resume ${run.id}`;
   if (liveness === "alive") return `\nna żywo: bench run status ${run.id} --watch · log: attempts/.runs/${run.id}/supervisor.log`;
   const failed = run.jobs.filter((j) => j.phase === "failed").length;
   return failed > 0

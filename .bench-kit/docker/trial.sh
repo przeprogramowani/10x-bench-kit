@@ -149,6 +149,16 @@ wall_s=$((end_epoch - start_epoch))
 # nieśledzone; diff --cached vs commit startowy łapie też zmiany, które
 # agent zdążył scommitować.
 git add -A
+# Nowe pliki > 20 MB (zrzut pamięci, artefakt builda) nie są pracą agenta
+# i wywracają zapis diffu: wypadają z patch.diff, lista w patch-excluded.txt.
+git diff --cached --name-only --diff-filter=A -z "$(cat /bench/start-sha)" |
+  while IFS= read -r -d '' f; do
+    size=$(stat -c %s -- "$f" 2>/dev/null || echo 0)
+    if [ "$size" -gt 20971520 ]; then
+      git rm -q --cached -- "$f"
+      printf '%s\t%s\n' "$size" "$f" >>"$out/patch-excluded.txt"
+    fi
+  done
 git diff --cached --binary "$(cat /bench/start-sha)" >"$out/patch.diff"
 
 # Metryki ze stanu harnessu tej próby (adapter per harness; kontrakt:

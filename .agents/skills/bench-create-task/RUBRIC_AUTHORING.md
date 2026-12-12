@@ -18,9 +18,70 @@ re-check. Write for a senior reviewer reading a diff.
 
 `evaluation-pool/judge/<task-name>-rubric.md`, referenced from the
 task's `evaluation[]` as `judge/<task-name>-rubric`. One rubric per
-task — rubrics are not shared across tasks (the axes are the task's),
-so there is no reuse decision to make; `default-rubric` in the pool is
-a generic format example, not a fallback for real tasks.
+task — rubrics are not shared across tasks, so there is no reuse
+decision to make; `default-rubric` in the pool is a generic format
+example, not a fallback for real tasks. What *is* shared is the
+**quality block** below: four criteria with fixed names that every
+rubric carries, anchored for this task.
+
+## Two blocks: the task's axes and the quality block
+
+A rubric grades two different things, and the analysis uses them
+differently:
+
+- **The task's axes** — completeness and correctness of *this*
+  request, from the order's Evaluation section (below). Names are the
+  task's own; they say whether the request was met.
+- **The quality block** — how the work is built, on axes that mean
+  the same thing in every task, so bench-analysis can compare models
+  on quality across tasks and not only on pass/fail. When several
+  models pass the same tasks, the decision moves to quality and
+  price; that comparison exists only if the axes were planned at
+  build time under the same names. A quality axis invented after the
+  run is a new rubric version and a paid re-evaluation of every
+  preserved attempt.
+
+The quality block — **exact names, all four in every rubric**:
+
+1. **`scope-discipline`** — the diff does what was asked and nothing
+   else: no unrelated refactors, renames, reformatting or features;
+   behaviour outside the request unchanged.
+2. **`convention-fit`** — the change looks like the repo wrote it: it
+   reuses the mechanisms, helpers and layering the repo already has
+   for this kind of work (name them for the judge), follows the repo's
+   idiom for errors, i18n, data access and state, and does not open a
+   competing pattern or a second source of truth.
+3. **`diff-economy`** — the change is as small as the solution allows
+   for a reviewer: no duplicated logic where a helper exists or one
+   shared function would do, no dead code, debug leftovers or
+   speculative options, no rewriting of working code to land the
+   feature. Size is judged against what the request needs, not against
+   a line count: a short diff that skips a requirement is a task-axis
+   defect, not economy.
+4. **`tests-for-change`** — the attempt adds or updates tests that
+   would fail without the change and cover the stated edge cases, in
+   the repo's test style. For a pure refactor: existing tests updated
+   to the new shape, nothing silently deleted.
+
+Rules for the block:
+
+- **Anchors are task-specific, names are not.** Write each quality
+  criterion's anchors and rule of thumb for this task (which helper
+  the repo already has, which neighbouring code is the precedent,
+  which edge cases the tests should hit). Never rename one
+  (`scope`, `tests-written`, `scope-conventions` break the comparison)
+  and never merge two into one.
+- **Weights:** the task's axes carry at least 0.6 together; each
+  quality criterion carries 0.05–0.15. The decisive task axis still
+  gates on its own (the checklist's arithmetic test, below).
+- **A quality axis the task makes nearly vacuous** (a one-line fix
+  with no room for a competing pattern) keeps its name and the minimum
+  weight 0.05, with an anchor saying what full marks mean here. Do not
+  drop it: a missing axis is a hole in the cross-task comparison.
+- **Correctness stays out of the quality block.** A bug the guards
+  missed (a race, a too-strict validator, a changed error contract)
+  belongs to the task's axes; the quality block grades how the work is
+  built, so the two signals stay separate in the analysis.
 
 ## Format contract (checked by `bench validate`)
 
@@ -102,8 +163,11 @@ valid JSON = 0 for the judge component.
 ## Deriving the criteria
 
 - Each axis of the order's Evaluation section becomes a criterion (or a
-  named penalty inside one). No criterion without a source in the
-  order; no axis left uncovered. Where the order says "at the builder's
+  named penalty inside one) — in the task's block, or as anchors of the
+  matching quality criterion when the axis is about scope, conventions,
+  economy or tests. No task criterion without a source in the
+  order; no axis left uncovered. The quality block is always present
+  and needs no source in the order. Where the order says "at the builder's
   discretion", derive the axis from the task type and say so in the
   report.
 - **A decisive axis dominates by weight and by anchors**, not by a
@@ -221,7 +285,7 @@ illustrate them. Keep them specific to *this* task's axes — a generic
 
 ## Read-only failure checklist
 
-Four defects recur regardless of domain and are found by reading the
+Four defects recur regardless of domain (plus the quality-block check) and are found by reading the
 rubric once — a minute instead of a wasted measurement:
 
 - [ ] **A criterion with no floor for the degenerate case.** A diff
@@ -250,6 +314,11 @@ rubric once — a minute instead of a wasted measurement:
       misplaced"), or both. A decisive axis is decisive only if losing
       it loses the task.
 
+- [ ] **The quality block is complete.** `scope-discipline`,
+      `convention-fit`, `diff-economy` and `tests-for-change` are all
+      present under exactly these names, 0.05–0.15 each, with anchors
+      written for this task; the task's axes carry at least 0.6.
+
 Plus the format checks: weights sum to 1 and match the JSON block;
 anti-nitpicking clause and conciseness contract verbatim; `version`
 present; no criterion requiring execution; no path/symbol the prompt
@@ -258,8 +327,9 @@ does not fix.
 ## In the build report
 
 The rubric path, the criteria/weights table with the source axis of
-each criterion, and the criterion you're least sure the judge will
-resolve.
+each criterion (quality-block criteria: "quality block" plus the
+order's axis folded into it, if any), and the criterion you're least
+sure the judge will resolve.
 
 ## After the first run
 
