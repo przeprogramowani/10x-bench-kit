@@ -1120,3 +1120,22 @@ model_profiles:
   ]);
   assert.equal(benchCli(["run", "--dry-run", ...opts]).status, 0);
 });
+
+test("host can finalize read-only Docker metrics without mutating the adapter file", { skip: process.platform === "win32" }, async () => {
+  const { linkSync } = await import("node:fs");
+  const { saveTrialMetrics } = await command("attempt.ts");
+  const { resolveModel } = await lib("harness.ts");
+  const dir = tempDir("bench-readonly-");
+  const path = join(dir, "metrics.json");
+  const original = join(dir, "adapter.json");
+  const metrics = { cost_usd: 1.2, cost_source: "harness", duration_s: 90 };
+  writeFileSync(path, JSON.stringify(metrics), { mode: 0o444 });
+  linkSync(path, original);
+  const spec = resolveModel("key", { model_profiles: { key: { model: "openrouter/a/b", auth: "api_key" } } });
+  saveTrialMetrics(path, metrics, spec, null);
+  const saved = JSON.parse(readFileSync(path));
+  assert.equal(saved.paid_usd, 1.2);
+  assert.equal(saved.duration_s, 90);
+  assert.equal(JSON.parse(readFileSync(original)).paid_usd, undefined);
+  assert.equal(readdirSync(dir).length, 2);
+});

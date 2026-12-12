@@ -103,6 +103,14 @@ import {
 import { ATTEMPT_FORMAT_VERSION } from "../schemas/attempt.ts";
 import type { Task } from "../schemas/task.ts";
 
+/** Docker may own the adapter file. Replace it in the runner-owned directory. */
+export function saveTrialMetrics(path: string, metrics: Record<string, unknown>, spec: ResolvedModel, price: ResolvedPrice | null) {
+  const note = finalizeCost(metrics, spec, price);
+  Object.assign(metrics, billingFields(metrics, spec.identity.auth));
+  writeJsonAtomic(path, metrics);
+  return note;
+}
+
 interface Options {
   root: string;
   models: string[] | null;
@@ -1112,12 +1120,8 @@ export async function attemptCommand(args: string[]): Promise<number> {
       const metricsFile = join(trialDir, "metrics.json");
       const metrics = readTrialJson<Record<string, unknown>>(metricsFile, label);
       if (metrics) {
-        const note = finalizeCost(metrics, harness, prices.get(model) ?? null);
-        Object.assign(metrics, billingFields(metrics, harness.identity.auth));
-        writeFileSync(metricsFile, JSON.stringify(metrics, null, 2) + "\n");
-        if (note) {
-          console.log(`cost:   ${label} — ${note}`);
-        }
+        const note = saveTrialMetrics(metricsFile, metrics, harness, prices.get(model) ?? null);
+        if (note) console.log(`cost:   ${label} — ${note}`);
       }
 
       writeFileSync(
