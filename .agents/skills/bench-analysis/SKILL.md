@@ -64,6 +64,11 @@ So the decision runs on three axes, in this order:
 A model drops out only on a **resolved** difference (sign test over
 tasks) on axis 1, then on axis 2; among those left, price decides.
 
+Read `health` before presenting rankings. For `review`, lead with the
+warnings and withhold a routing decision until the flagged cases have
+been inspected. Report timeouts separately, including timed-out passes.
+A missing historical environment fingerprint means unknown parity.
+
 ## Hard rules
 
 1. **Arithmetic is computed, never estimated.** Every figure comes

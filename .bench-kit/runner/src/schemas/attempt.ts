@@ -61,6 +61,9 @@ export const AttemptSchema = z.object({
   trial: z.number().int().positive(),
   /** Obraz zadania użyty w próbie (odtwarzalny z task.yaml). */
   image: z.string().min(1),
+  failure_kind: z.enum(["stopped", "signal", "provider", "harness", "container", "timeout"]).optional(),
+  idle_s: z.number().nonnegative().nullable().optional(),
+  environment_id: z.string().min(1).optional(),
   /** Commit startowy workspace'u (punkt odniesienia patch.diff). */
   start_sha: z.string().regex(/^[0-9a-f]{40}$/),
   /** Pinowany commit repo bazowego z task.yaml w chwili próby. */

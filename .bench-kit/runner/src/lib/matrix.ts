@@ -1,3 +1,4 @@
+import { exclusion } from "./eligibility.ts";
 import { comparable, paid, type BillingType } from "./billing.ts";
 /**
  * Stan macierzy z dysku — wspólny odczyt dla `bench status` i
@@ -227,13 +228,13 @@ export function cellStatus(root: string, task: string, model: string, target: nu
       if (attempt?.quota) continue;
       if (attempt) {
         const metrics = readJson(join(dir, "metrics.json"));
-        const result = readJson(join(resultsCell, name, "result.json"));
+        const result = exclusion(attempt) ? null : readJson(join(resultsCell, name, "result.json"));
         const reasons = result ? staleReasons((result.stamps ?? {}) as Record<string, unknown>, era) : [];
         const stopped = attempt.stopped as { reason?: unknown } | null | undefined;
         const evaluating = existsSync(join(dir, EVALUATING_FILE)) && runningMarkerState(readJson(join(dir, EVALUATING_FILE))) === "running";
         trials.push({
           trial,
-          state: attempt.infra_failure === true ? "infra" : "done",
+          state: exclusion(attempt) ? "infra" : "done",
           cost_usd: comparable(metrics),
           billing: attempt.billing === "subscription" ? "subscription" : "api",
           paid_usd: paid({ ...metrics, billing: attempt.billing }),
@@ -244,14 +245,7 @@ export function cellStatus(root: string, task: string, model: string, target: nu
           evaluating,
           progress: null,
           heartbeat_age_s: null,
-          infra_reason:
-            attempt.infra_failure !== true
-              ? null
-              : stopped
-                ? `zatrzymana: ${String(stopped.reason ?? "?")}`
-                : attempt.resource_kill === true
-                  ? "kill sygnałem"
-                  : "awaria infrastruktury",
+          infra_reason: stopped ? `zatrzymana: ${String(stopped.reason ?? "?")}` : exclusion(attempt),
         });
       } else if (existsSync(join(dir, "running.json"))) {
         const marker = readJson(join(dir, "running.json"));

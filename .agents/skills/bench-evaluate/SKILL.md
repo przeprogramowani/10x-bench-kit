@@ -69,8 +69,12 @@ preflight → scope + cost → bench run (background; status on demand) → hand
   requested dry run. For projection only, go to step 2 and stop after
   reporting the plan. A projection never replaces proof on the pin.
 - **New tasks** (`ready` in `bench backlog`, no attempts yet):
-  `bench validate --assert --tasks <new tasks>`. One container pass, no
-  model: repo guards must be green on the pin, `tests/<task>-pr` red.
+  `bench validate --assert --tasks <new tasks>`. No model calls. For PR tasks the runner
+  checks the pin (repo guards green, `tests/<task>-pr` red with test
+  diagnostics) and the merged SHA (all deterministic guards green).
+  Inspect any setup error or unexpected failure before launch. Never
+  skip a test just to get green. Check the runtime and package manager
+  against CI, then document and audit any necessary guard change.
   A task that fails stays out of the matrix; paste its output in the
   handover. A `-pr` guard that's green on the pin measures nothing; one
   that crashes needs a different install or test command
@@ -154,6 +158,13 @@ your own turn open.
   in progress, and active `bench run`s.
 
 ### 4. Evaluate
+
+The supervisor waits for each task’s first round before scheduling its
+repeats. This uses the planned trials. Read `health` in JSON status.
+Investigate repeated timeouts using wall time, session duration and the
+last command or subagent event. A timeout alone does not establish a
+harness failure. Cross-model guard alerts require reading the specific
+failed assertions before changing the pool.
 
 Evaluation is automatic under `bench run` (`--no-evaluate` turns it
 off): guards in a container, then the API judge on the diff, results

@@ -353,17 +353,29 @@ function currentEra(results) {
   return [...byKey.values()].sort((a, b) => b.scoring - a.scoring || b.preferred - a.preferred || b.count - a.count)[0]?.key ?? null;
 }
 /** Próby wyłączone z oceny (awaria infrastruktury / kill zasobowy) — z attempts/. */
+function attemptMeta(dir) {
+  try { return JSON.parse(readIf(join(dir, "attempt.json"))); }
+  catch { return { infra_failure: true }; }
+}
+const excludedTrial = a => Boolean(a?.infra_failure || a?.provider_error || a?.resource_kill || a?.stopped || a?.quota);
+
+const excludedCosts = [];
 function excludedAttempts(cellDir) {
   let excluded = 0;
   for (const trialDir of dirs(cellDir)) {
     if (!/^trial-\d+$/.test(trialDir)) continue;
-    const f = join(cellDir, trialDir, "attempt.json");
-    if (!existsSync(f)) continue;
+    const dir = join(cellDir, trialDir);
+    const meta = attemptMeta(dir);
+    if (!excludedTrial(meta)) continue;
+    excluded++;
+    let metrics;
     try {
-      if (JSON.parse(readFileSync(f, "utf8")).infra_failure === true) excluded++;
-    } catch {
-      // nieczytelny attempt.json nie zmienia rachunku
-    }
+      metrics = JSON.parse(readIf(join(dir, "metrics.json")) ?? readIf(join(dir, "result.json")));
+    } catch { metrics = null; }
+    const cost = metrics?.cost_source === null ? null : metrics?.cost_usd ?? null;
+    const paid = meta.paid_usd !== undefined ? meta.paid_usd : metrics?.paid_usd !== undefined ? metrics.paid_usd :
+      meta.billing === "subscription" ? null : cost;
+    excludedCosts.push({paid_usd: paid, cost_usd: cost});
   }
   return excluded;
 }
@@ -408,7 +420,9 @@ const paidTotal = (rows) => rows.every(r => typeof r.paid_usd === "number")
 const tasks = [];
 const eras = new Set();
 
-for (const task of dirs(resultsRoot)) {
+const warnings = [];
+const timeouts = new Map();
+for (const task of new Set([...dirs(resultsRoot), ...dirs(attemptsRoot).filter(t => !t.startsWith("."))])) {
   if (onlyTask && task !== onlyTask) continue;
   const models = [];
   const evaluation = evaluationSpec(task);
@@ -421,7 +435,8 @@ for (const task of dirs(resultsRoot)) {
   for (const modelDir of dirs(join(resultsRoot, task))) {
     for (const trialDir of dirs(join(resultsRoot, task, modelDir))) {
       const f = join(resultsRoot, task, modelDir, trialDir, "result.json");
-      if (existsSync(f)) all.push({ modelDir, trialDir, r: JSON.parse(readFileSync(f, "utf8")) });
+      const meta = attemptMeta(join(attemptsRoot, task, modelDir, trialDir));
+      if (existsSync(f) && !excludedTrial(meta)) all.push({ modelDir, trialDir, meta, r: JSON.parse(readFileSync(f, "utf8")) });
     }
   }
   const isCurrent = freshness
@@ -445,6 +460,11 @@ for (const task of dirs(resultsRoot)) {
       }
       trials.push({
         trial: r.trial,
+        timed_out: x.meta?.execution?.timed_out ?? null,
+        idle_s: x.meta?.idle_s ?? null,
+        failure_kind: x.meta?.failure_kind ?? null,
+        wall_duration_s: x.meta?.execution?.wall_duration_s ?? null,
+        environment_id: x.meta?.environment_id ?? null,
         total: r.total,
         // Bramka z runnera (guardy zielone + judge ≥ próg); wyniki sprzed
         // bramki — legacy próg sumy.
@@ -596,6 +616,17 @@ for (const task of dirs(resultsRoot)) {
 
   // Ostrzeżenia, które muszą jechać razem z liczbą, bo inaczej nagłówek kłamie.
   const caveats = [];
+  const details = measured.flatMap(m => m.trials_detail);
+  const environments = new Set(details.map(d => d.environment_id).filter(Boolean));
+  if (environments.size > 1) warnings.push(task + ": różne obrazy środowiska");
+  const failedGuard = d => d.breakdown.gates["tests/" + task + "-pr"] < 1;
+  if (measured.filter(m => m.trials_detail.some(failedGuard)).length >= 2 && details.filter(failedGuard).length > details.length / 2)
+    warnings.push(task + ": większość prób oblała guard PR na wielu modelach, sprawdź przypadki testowe");
+  for (const m of models) {
+    if (m.excluded) warnings.push(task + " × " + m.model_id + ": wykluczone próby: " + m.excluded);
+    const n = m.trials_detail?.filter(d => d.timed_out).length ?? 0;
+    if (n) timeouts.set(m.model_id, (timeouts.get(m.model_id) ?? 0) + n);
+  }
   if (pick) {
     if (pick.trials < 3) {
       caveats.push(
@@ -821,7 +852,14 @@ const qualityDecision = {
       : null,
 };
 
+for (const [model, n] of timeouts) if (n >= 2) warnings.push(model + ": timeout × " + n);
+const health = { status: warnings.length ? "review" : taskRates.size ? "no_alerts" : "unmeasured", warnings, timeouts: Object.fromEntries(timeouts) };
+if (warnings.length) {
+  qualityDecision.provisional = true;
+  qualityDecision.note = warnings.join(" · ") + " " + (qualityDecision.note ?? "");
+}
 const out = {
+  health,
   generated_at: new Date().toISOString(),
   root,
   pass_threshold: threshold,
@@ -852,7 +890,8 @@ const out = {
     below_best: belowBest,
     decision: qualityDecision,
   },
-  total_paid_usd: paidTotal(tasks),
+  excluded_paid_usd: paidTotal(excludedCosts),
+  total_paid_usd: paidTotal([...tasks, ...excludedCosts]),
   total_spend_usd: tasks.reduce((s, t) => s + t.spend_usd, 0),
 };
 
@@ -885,7 +924,7 @@ if (htmlPath) {
     // a brak flagi zostawia domyślkę szablonu — stąd undefined, nie "".
     heading: {
       title,
-      ...(headLede === undefined ? {} : { lede: headLede }),
+      ...(warnings.length ? { lede: ["Wymaga weryfikacji", ...warnings, headLede].filter(Boolean).join(" · ") } : headLede === undefined ? {} : { lede: headLede }),
       ...(headEyebrow === undefined ? {} : { eyebrow: headEyebrow }),
     },
     generated_at: out.generated_at,

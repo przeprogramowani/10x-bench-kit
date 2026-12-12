@@ -36,10 +36,11 @@ procedury (pliki obok SKILL.md) dopiero, gdy są potrzebne:
 - **Budowa statyczna, dowód na biegu** — bench-create-task kończy na
   plikach i zielonym `bench validate`: bez `bench assert`, sędziego,
   prób, pustych diffów i wariantów. Zanim bench-evaluate zapłaci za
-  pierwszą próbę nowego zadania, dowodzi go na pinie jednym
+  pierwszą próbę nowego zadania, dowodzi go jednym
   `bench validate --assert --tasks <nowe>` (guardy repo zielone,
-  `tests/<zadanie>-pr` czerwony); zadanie czerwone tam nie wchodzi do
-  macierzy. Wykonalność i rozdzielczość rubryki mierzy sam bieg.
+  `tests/<zadanie>-pr` czerwony na pinie z diagnostyką testu,
+  na zmergowanym SHA wszystkie guardy zielone). Zadanie bez dowodu
+  nie wchodzi do macierzy. Wykonalność i rozdzielczość rubryki mierzy sam bieg.
   Benchmark nie pisze implementacji referencyjnych: referencją jest
   zmergowany commit (SHA w zleceniu i w raporcie budowy), nigdy
   przechowywany w instancji.

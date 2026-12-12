@@ -1,3 +1,4 @@
+import { proveTask } from "../lib/proof.ts";
 import { billingFields, paid, comparable } from "../lib/billing.ts";
 /**
  * bench attempt — LOKALNE wykonanie prób macierzy model × zadanie × próba,
@@ -195,16 +196,30 @@ function parseArgs(args: string[]): Options | null {
 const PROVIDER_ERROR_PATTERN =
   /rate.?limit|overloaded|internal server error|bad gateway|service unavailable|requires more credits|insufficient (?:credits|funds|balance|quota)|payment required|exceeded your current quota|(?:status(?: code)?|HTTP)[ :]*(?:402|429|5\d\d)\b/i;
 
-function detectProviderError(
+export function detectProviderError(
   trialDir: string,
   execution: { agent_exit: number; timed_out: boolean } | null,
   spec: HarnessModel,
 ): boolean {
-  if (!execution || execution.timed_out || execution.agent_exit === 0) return false;
+  if (!execution || execution.timed_out || execution.agent_exit === 0 || signalFromExit(execution.agent_exit)) return false;
   const logPath = join(trialDir, "agent.log");
   if (!existsSync(logPath)) return false;
   const log = readFileSync(logPath, "utf8");
-  if (spec.harness === "opencode") return PROVIDER_ERROR_PATTERN.test(log.slice(-8000));
+  if (spec.harness === "opencode") {
+    // Only the terminal CLI diagnostic. Tool output can contain application errors.
+    const terminal = log.slice(-8000);
+    const plain = terminal.replace(ANSI_PATTERN, "").trimEnd();
+    const diagnostic = plain.match(/(?:^|\n)Error: (\{[\s\S]*\})$/)?.[1];
+    if (!diagnostic) {
+      const line = terminal.trimEnd().split("\n").at(-1) ?? "";
+      return line.startsWith("\x1b[91m\x1b[1mError: ") && PROVIDER_ERROR_PATTERN.test(line);
+    }
+    try {
+      const { name, data } = JSON.parse(diagnostic);
+      if (name !== "APIError" && name !== "UnknownError") return false;
+      return PROVIDER_ERROR_PATTERN.test(`status: ${data?.statusCode ?? ""} ${data?.message ?? ""}`);
+    } catch { return false; }
+  }
   // Harnessy JSONL: tylko pola błędów (wynik is_error, turn.failed, error),
   // nie cała treść — agent czytający kod o rate limitach to nie awaria.
   const errors: string[] = [];
@@ -820,11 +835,13 @@ export async function attemptCommand(args: string[]): Promise<number> {
 
     const repoUrls = new Map(config.base_repos.map((r) => [r.name, r.url]));
     const prepared = new Map<string, PreparedTask>();
+    const environmentId = sh(engine, ["image", "inspect", "--format", "{{.Id}}", baseImage]).stdout.trim() || undefined;
     const taskHashes = new Map<string, string>();
     for (const name of new Set(plan.filter((c) => c.numbers.length > 0).map((c) => c.task))) {
       const task = loadTask(root, name);
       const url = repoUrls.get(task.repo);
       if (!url) throw new Error(`tasks/${name}: repo "${task.repo}" nie istnieje w base_repos — uruchom \`bench validate\``);
+      proveTask(engine, root, baseImage, config, name, task, url);
       const existing = opts.prepared ? existingTaskImage(engine, name, task) : null;
       prepared.set(name, existing ?? prepareTaskImage(engine, root, baseImage, name, task, url));
       taskHashes.set(name, hashTaskDir(join(root, "tasks", name)));
@@ -947,6 +964,7 @@ export async function attemptCommand(args: string[]): Promise<number> {
       let providerError = false;
       let harnessFailure: string | null = null;
       let resourceKill = false;
+      let idleSeconds: number | null = null;
       let stopped: StopRequest | null = null;
       let attempts = 0;
       const runningPath = join(trialDir, "running.json");
@@ -967,10 +985,12 @@ export async function attemptCommand(args: string[]): Promise<number> {
         let stopSentAt: number | null = null;
         let stalledFor: number | null = null;
         const stall = newStallWatch();
+        idleSeconds = null;
         const watch = setInterval(() => {
           try {
             refreshProgress(trialDir, harness, prices.get(model) ?? null);
             const idle = stallSeconds(stall, readJsonFile<Record<string, unknown>>(join(trialDir, HEARTBEAT_FILE)));
+            idleSeconds = idle === null ? null : Math.floor(idle);
             if (stalledFor === null && idle !== null && idle >= STALL_S) {
               stalledFor = Math.round(idle);
               console.error(`trial:  ${label} — harness bez aktywności od ${Math.round(idle / 60)} min (zawieszenie): zatrzymuję agenta`);
@@ -1089,6 +1109,9 @@ export async function attemptCommand(args: string[]): Promise<number> {
           failures++;
           writeFileSync(join(trialDir, "container.log"), (result.stdout ?? "") + (result.stderr ?? ""));
           console.error(`trial:  ${label} — AWARIA infrastruktury (kod ${result.status}); szczegóły: ${trialDir}/container.log`);
+        } else if (providerError) {
+          failures++;
+          console.error(`trial:  ${label} — błąd dostawcy po retry, bez oceny: ${trialDir}/agent.log`);
         } else if (harnessFailure) {
           // Także po retry: próba nic nie mówi o modelu — infra_failure wyłącza
           // ją z oceny (ta sama ścieżka co awaria kontenera), powód w container.log.
@@ -1111,8 +1134,7 @@ export async function attemptCommand(args: string[]): Promise<number> {
         } else if (execution && execution.timed_out) {
           console.log(`trial:  ${label} — TIMEOUT po ${task.timeout_s}s (artefakty częściowe zapisane)`);
         } else if (execution) {
-          const note = providerError ? ", provider_error także po retry" : "";
-          console.log(`trial:  ${label} — zakończona (agent exit ${execution.agent_exit}, ${execution.wall_duration_s}s${note})`);
+          console.log(`trial:  ${label} — zakończona (agent exit ${execution.agent_exit}, ${execution.wall_duration_s}s)`);
         }
         break;
       }
@@ -1162,12 +1184,16 @@ export async function attemptCommand(args: string[]): Promise<number> {
             start_sha: startSha,
             pinned_commit: task.commit,
             task_hash: taskHashes.get(name),
+            environment_id: environmentId,
+            idle_s: idleSeconds,
+            failure_kind: stopped ? "stopped" : resourceKill ? "signal" : providerError ? "provider" :
+              harnessFailure ? "harness" : infraFailure ? "container" : execution?.timed_out ? "timeout" : undefined,
             kit_version: kitVersion,
             started_at: startedAt,
             finished_at: new Date().toISOString(),
             timeout_s: task.timeout_s,
             memory_limit_mb: memoryMb,
-            infra_failure: infraFailure || resourceKill || stopped !== null,
+            infra_failure: infraFailure || providerError || resourceKill || stopped !== null,
             provider_error: providerError,
             resource_kill: resourceKill,
             stopped,

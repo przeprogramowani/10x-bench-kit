@@ -38,7 +38,8 @@ import { CheckFileSchema } from "../schemas/check.ts";
 import { parseRubric } from "../lib/judge.ts";
 import { detectEngine, ensureBaseImage, removeTree } from "../lib/containers.ts";
 import { HARNESSES, resolveModel, subscriptionBlock, parseModelId, underlyingModel, unknownHarnessPrefix } from "../lib/harness.ts";
-import { applyPrepare, buildStartWorkspace, runAssertions } from "../lib/reference.ts";
+import { guardAudit } from "../lib/environment.ts";
+import { proveTask, mergedCommit } from "../lib/proof.ts";
 import { localPinClone } from "../lib/pin-source.ts";
 import { gitAuthArgs } from "../lib/git-auth.ts";
 import { fetchOpenRouterModelIds, openRouterCatalogId } from "../lib/pricing.ts";
@@ -209,7 +210,7 @@ export async function validateCommand(args: string[]): Promise<number> {
   const phases = ["schematy i spójność (lokalnie, szybkie)"];
   if (opts.offline) phases.push("sieć — POMINIĘTA (--offline)");
   else phases.push("sieć: osiągalność repo + istnienie pinów (ls-remote/fetch — najdłuższa część) + id modeli w katalogu OpenRouter");
-  if (opts.assert) phases.push("referencje (--assert): asercje na stanie startowym w kontenerze");
+  if (opts.assert) phases.push("referencje (--assert): pin i zmergowana zmiana dla zadań PR");
   console.log(`bench validate — fazy:${phases.map((p, i) => `\n  ${i + 1}. ${p}`).join("")}`);
   const phase = (n: number) => console.log(`\n— faza ${n}/${phases.length}: ${phases[n - 1]} —`);
   phase(1);
@@ -370,6 +371,10 @@ export async function validateCommand(args: string[]): Promise<number> {
           }
         }
       } else {
+        if (ref.endsWith("-pr")) {
+          const hints = guardAudit(join(assertionPath, "files"));
+          if (hints.length) report({ level: "warn", where: ref, message: "porównanie literalne danych — sprawdź wymóg formatu, escaping i równoważne zapisy: " + hints.slice(0, 5).join(", ") });
+        }
         const checkPath = join(assertionPath, "check.yaml");
         if (!existsSync(checkPath)) {
           report({ level: "error", where: `evaluation-pool/${ref}`, message: "brak check.yaml (kontrakt asercji nie-LLM-owych)" });
@@ -404,6 +409,8 @@ export async function validateCommand(args: string[]): Promise<number> {
     }
 
     // --- deklaracje reference: klucze ⊆ evaluation[], tylko nie-LLM-owe ---
+    try { mergedCommit(root, name, task); }
+    catch (err) { report({ level: "error", where: "tasks/" + name, message: String(err) }); }
     for (const ref of Object.keys(task.reference ?? {})) {
       if (ref.startsWith("judge/")) {
         report({ level: "error", where, message: `reference deklaruje "${ref}" — dotyczy tylko asercji nie-LLM-owych (sędzia nie biegnie na referencji)` });
@@ -542,7 +549,7 @@ export async function validateCommand(args: string[]): Promise<number> {
       );
     } else {
       try {
-        console.log(`info:  ${declared.length} zadań(nie) z deklaracjami reference; każde = fetch pina + kontener oceny (minuty przy zimnym cache'u)`);
+        console.log(`info:  ${declared.length} zadań(nie) z deklaracjami reference; pin oraz dla zadań PR zmergowana zmiana (kontenery bez modelu)`);
         process.stdout.write("info:  obraz bazowy (build/cache) … ");
         const engine = detectEngine(opts.engine);
         const imageT0 = Date.now();
@@ -553,42 +560,11 @@ export async function validateCommand(args: string[]): Promise<number> {
           assertDone++;
           const url = repoUrls.get(task.repo);
           if (!url || task.commit === PLACEHOLDER_COMMIT) continue; // zaraportowane wyżej
-          const refs = Object.keys(task.reference ?? {}).filter((ref) => !ref.startsWith("judge/"));
-          if (refs.length === 0) continue;
-          console.log(`info:  [${assertDone}/${declared.length}] tasks/${name}: stan startowy ${task.repo}@${task.commit.slice(0, 12)}… (${refs.length} asercji)`);
-          const overlay = join(root, "tasks", name, "overlay");
-          const workspace = buildStartWorkspace(url, task.commit, existsSync(overlay) ? overlay : null, config.defaults.context_files, localPinClone(root, task.repo, task.commit));
           try {
-            if (task.prepare) {
-              applyPrepare(engine, image, workspace, task.prepare, {
-                depsCache: config.evaluation.deps_cache,
-                memoryMb: task.memory_mb ?? config.resources.memory_mb ?? null,
-                pidsLimit: config.resources.pids_limit ?? null,
-              });
-            }
-            const outcomes = runAssertions(engine, root, image, workspace, refs, null, {
-              depsCache: config.evaluation.deps_cache,
-              memoryMb: task.memory_mb ?? config.resources.memory_mb ?? null,
-              pidsLimit: config.resources.pids_limit ?? null,
-            });
-            for (const ref of refs) {
-              const expectation = (task.reference ?? {})[ref];
-              const outcome = outcomes[ref];
-              const passes = (outcome?.score ?? 0) >= 1;
-              if ((expectation === "pass") === passes) {
-                ok(`tasks/${name}: ${ref} na stanie startowym zgodnie z deklaracją (${expectation})`);
-              } else {
-                const failed = outcome?.checks.filter((c) => c.exit !== 0).map((c) => `${c.name}: exit ${c.exit}`).join("; ");
-                report({
-                  level: "error",
-                  where: `tasks/${name}`,
-                  message: `asercja "${ref}" na stanie startowym ${passes ? "przechodzi" : "nie przechodzi"}, a deklaracja mówi "${expectation}"${failed ? ` (${failed})` : ""} — popraw asercję, overlay albo deklarację`,
-                });
-              }
-            }
-          } finally {
-            // Artefakty task.prepare tworzy kontener — mogą nie należeć do użytkownika hosta.
-            removeTree(workspace, { engine, image });
+            console.log(`info:  [${assertDone}/${declared.length}] tasks/${name}`);
+            proveTask(engine, root, image, config, name, task, url, true);
+          } catch (err) {
+            report({ level: "error", where: "tasks/" + name, message: String(err) });
           }
         }
       } catch (err) {

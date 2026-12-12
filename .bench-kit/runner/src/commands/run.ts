@@ -1,3 +1,5 @@
+import { proveTask } from "../lib/proof.ts";
+import { exclusion } from "../lib/eligibility.ts";
 import { archiveInterruption, priorInterruptions, quotaWait, Interruption } from "../lib/quota.ts";
 import { paid, comparable } from "../lib/billing.ts";
 import { resolveModel, checkIdentity, subscriptionBlock } from "../lib/harness.ts";
@@ -74,7 +76,7 @@ import {
   readRun,
   readText,
   runDir,
-  runSummaryLine,
+  runSummaryLine, calibrationPending, runHealth,
   supervisorLiveness,
   takeControl,
   writeControl,
@@ -473,6 +475,11 @@ async function supervise(root: string, id: string): Promise<number> {
     const metrics = readJson(join(abs(job), "metrics.json"));
     job.cost_usd = comparable(metrics);
     job.paid_usd = paid({ ...metrics, billing: attempt.billing ?? metrics?.billing });
+    const execution = attempt.execution as { timed_out?: boolean; wall_duration_s?: number } | null;
+    job.failure_kind = typeof attempt.failure_kind === "string" ? attempt.failure_kind : undefined;
+    job.idle_s = typeof attempt.idle_s === "number" ? attempt.idle_s : null;
+    job.timed_out = execution?.timed_out === true;
+    job.wall_duration_s = execution?.wall_duration_s;
     job.duration_s = typeof metrics?.duration_s === "number" ? metrics.duration_s : null;
     job.live = null;
     job.heartbeat_age_s = null;
@@ -480,16 +487,12 @@ async function supervise(root: string, id: string): Promise<number> {
     if (stopped) {
       // Zatrzymana na żądanie (cancel / budżet) — nie porażka próby; koszt i artefakty zostają.
       setPhase(job, "cancelled", `zatrzymana (${stopped.reason ?? "?"}) — artefakty częściowe zachowane, wyłączona z oceny`);
-    } else if (attempt.infra_failure === true) {
-      const why =
-        attempt.resource_kill === true
-          ? `zabita sygnałem po retry (OOM?) — ${job.dir}/signal.json`
-          : `awaria infrastruktury — ${job.dir}/container.log`;
+    } else if (exclusion(attempt)) {
+      const log = attempt.resource_kill ? "signal.json" : attempt.provider_error ? "agent.log" : "container.log";
+      const why = `${exclusion(attempt)} — ${job.dir}/${log}`;
       setPhase(job, "failed", why);
       tripBreaker(job, "attempt", why);
     } else {
-      if (attempt.provider_error === true)
-        tripBreaker(job, "attempt", `błąd dostawcy także po retry (limit/kredyty/429/5xx?) — ${job.dir}/agent.log`);
       if (run.options.evaluate && run.status !== "cancelling") setPhase(job, "eval-queued");
       else setPhase(job, "done", run.options.evaluate ? "bez oceny (bieg anulowany) — bench evaluate --attempt " + job.dir : "bez oceny (--no-evaluate)");
     }
@@ -538,9 +541,11 @@ async function supervise(root: string, id: string): Promise<number> {
         const task = loadTask(root, name);
         const url = urls.get(task.repo);
         if (!url) throw new Error(`repo "${task.repo}" nie istnieje w base_repos`);
+        proveTask(engine, root, baseImage, config, name, task, url);
         prepareTaskImage(engine, root, baseImage, name, task, url);
         event({ event: "prepared", task: name });
       } catch (err) {
+        say(String(err));
         const why = `przygotowanie obrazu: ${(err instanceof Error ? err.message : String(err)).split("\n")[0]}`;
         for (const job of run.jobs) if (job.task === name && job.phase === "queued") setPhase(job, "failed", why);
       }
@@ -622,7 +627,7 @@ async function supervise(root: string, id: string): Promise<number> {
         const result = fresh ? readJson(resultPath) : null;
         if (result && typeof result.total === "number") {
           job.result = { passed: result.passed === true, total: result.total, pass_reason: String(result.pass_reason ?? "") };
-          setPhase(job, "done", `${job.result.passed ? "PASS" : "FAIL"} ${job.result.total.toFixed(2)} — ${job.result.pass_reason}`);
+          setPhase(job, "done", `${job.timed_out ? "TIMEOUT · " : ""}${job.result.passed ? "PASS" : "FAIL"} ${job.result.total.toFixed(2)} — ${job.result.pass_reason}`);
         } else {
           const skip = tail(jobLog(root, id, job.id, "evaluate"), /^skip:/);
           if (skip && live.exit === 0) setPhase(job, "done", skip.replace(/^skip:\s*/, ""));
@@ -682,6 +687,10 @@ async function supervise(root: string, id: string): Promise<number> {
       const ownActive = () => run.jobs.filter((j) => ACTIVE_PHASES.includes(j.phase)).length;
       for (const job of run.jobs) {
         if (job.phase !== "queued") continue;
+        if (calibrationPending(job, run.jobs)) {
+          setPhase(job, "queued", "kalibracja: czeka na pierwszą rundę zadania");
+          continue;
+        }
         const wait = quotaWait(job, run.jobs);
         if (wait) {
           setPhase(job, "queued", wait);
@@ -771,6 +780,26 @@ function jobDetail(job: Job): string {
   return job.reason ?? "";
 }
 
+// Earlier supervisors did not persist execution diagnostics on jobs. Only
+// join the matching attempt from the original run window, never a later retry.
+export function withLegacyDiagnostics(root: string, run: RunState): RunState {
+  const jobs = run.jobs.map(job => {
+    if (job.phase !== "done" || job.timed_out !== undefined || !job.started_at || !job.finished_at) return job;
+    const meta = readJson(join(root, job.dir, "attempt.json"));
+    if (!meta || meta.task !== job.task || meta.model !== job.model || meta.trial !== job.trial ||
+        !(Date.parse(String(meta.finished_at)) >= Date.parse(job.started_at) && Date.parse(String(meta.finished_at)) <= Date.parse(job.finished_at))) return job;
+    const execution = meta.execution as { timed_out: boolean; wall_duration_s: number } | null;
+    const why = exclusion(meta);
+    return {
+      ...job,
+      timed_out: execution?.timed_out,
+      wall_duration_s: execution?.wall_duration_s,
+      ...(why ? { phase: "failed" as const, reason: why, result: null } : {}),
+    };
+  });
+  return { ...run, jobs };
+}
+
 export function renderRun(run: RunState, liveness: "alive" | "dead" | "finished"): string {
   const lines: string[] = [];
   const state = liveness === "dead" ? `${run.status} — SUPERVISOR NIE ODPOWIADA (bench run resume ${run.id})` : run.status;
@@ -783,6 +812,8 @@ export function renderRun(run: RunState, liveness: "alive" | "dead" | "finished"
   if (run.breaker)
     lines.push(`  BEZPIECZNIK (${ago(run.breaker.at)} temu, ${run.breaker.job}): ${run.breaker.reason} — ` +
         (liveness === "finished" ? "bieg zakończony; po naprawie powtórz zepsute próby (bench attempt … --force) albo nowy bench run" : `po naprawie: bench run resume ${run.id}`));
+  const health = runHealth(run.jobs);
+  lines.push(`  jakość pomiaru: ${health.status} · timeouty: ${health.timeouts}`, ...health.warnings.map(w => "  UWAGA " + w));
   const rows = run.jobs.map((job) => ({
     job: `${job.task} × ${job.model}${job.identity && job.identity.model !== job.model ? " (" + job.identity.model + ", " + job.identity.auth + ")" : ""} × ${job.trial}`,
     phase: job.phase,
@@ -862,9 +893,9 @@ async function manageCommand(sub: "status" | "list" | "pause" | "resume" | "canc
     const runId = resolveRunId(root, id);
     if (sub === "status") {
       for (;;) {
-        const run = readRun(root, runId) as RunState;
+        const run = withLegacyDiagnostics(root, readRun(root, runId) as RunState);
         const liveness = supervisorLiveness(run);
-        if (json) console.log(JSON.stringify({ ...run, supervisor: liveness }, null, 2));
+        if (json) console.log(JSON.stringify({ ...run, health: runHealth(run.jobs), supervisor: liveness }, null, 2));
         else {
           if (watch && process.stdout.isTTY) process.stdout.write("\x1b[2J\x1b[H");
           console.log(renderRun(run, liveness));

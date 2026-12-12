@@ -161,7 +161,14 @@ case must still fail on the pin, i.e. still exercise the new behaviour:
 a case reduced to "doesn't throw" is a drop. Keep the file otherwise
 byte-exact, mark each edit with a one-line `bench: <reason>` comment in
 the file's comment syntax, and record every drop and edit in the
-report's audit table. If nothing left in the guard checks the core of
+report's audit table. For every exact string assertion on serialized
+output, check a semantically equivalent alternative (quotes, escaping,
+key order, whitespace). Prefer parsing and comparing values unless the
+spec requires those bytes. Document why each retained literal matters.
+A guard must expose setup failures with `[bench] SETUP_FAILED` and exit
+nonzero. Keep the failing test name and diagnostic in its output.
+
+If nothing left in the guard checks the core of
 the request, refuse the order.
 
 ### 6. Rubric
