@@ -96,7 +96,7 @@ export function lastActivity(harness, tail) {
     return null;
   }
   const lines = tail.replace(ANSI, "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  return lines.length ? clip(lines[lines.length - 1]) : null;
+  return clip(lines.findLast(line => line !== "(no output)") ?? lines.at(-1) ?? "") || null;
 }
 
 /** Liczba zdarzeń agenta (tury/elementy) — miara "czy coś się dzieje", nie metryka próby. */

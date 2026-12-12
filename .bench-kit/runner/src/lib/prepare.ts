@@ -1,3 +1,4 @@
+import { nodeBin } from "./environment.ts";
 /**
  * Przygotowanie obrazu zadania — wspólne dla `bench attempt` (wykonanie)
  * i `bench evaluate` (ocena zachowanej próby, gdy obraz nie istnieje
@@ -63,6 +64,7 @@ export function prepareTaskImage(engine: string, root: string, baseImage: string
     // zamiast płacone przy każdym wejściu do kontenera oceny/próby.
     // Artefakty prepare są commitowane, a start-sha w obrazie aktualizowany —
     // inaczej `git add -A` w trial.sh wciągnąłby np. node_modules do patch.diff.
+    const bin = nodeBin(workspace);
     const prepareLines = task.prepare
       ? [
           `RUN cd /workspace && ( ${task.prepare} ) \\`,
@@ -73,7 +75,7 @@ export function prepareTaskImage(engine: string, root: string, baseImage: string
       : [];
     writeFileSync(
       join(context, "Dockerfile"),
-      [`FROM ${baseImage}`, "COPY workspace/ /workspace/", "COPY prompt.md start-sha /bench/", ...prepareLines, ""].join("\n"),
+      [`FROM ${baseImage}`, ...(bin ? [`ENV PATH="${bin}:\${PATH}"`] : []), "COPY workspace/ /workspace/", "COPY prompt.md start-sha /bench/", ...prepareLines, ""].join("\n"),
     );
 
     console.log(

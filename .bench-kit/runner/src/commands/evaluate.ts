@@ -1,3 +1,4 @@
+import { exclusion } from "../lib/eligibility.ts";
 import { paid, billingFields } from "../lib/billing.ts";
 /**
  * bench evaluate — ocenia ZACHOWANE PRÓBY (kontrakt ATTEMPT_FORMAT.md)
@@ -60,7 +61,7 @@ import { hashTaskDir, rubricVersionStamp } from "../lib/era.ts";
 import { judgeTrial, parseRubric, parseVerdict, type JudgeVerdict } from "../lib/judge.ts";
 import { buildEvalPlan } from "../lib/reference.ts";
 import { underlyingModel } from "../lib/harness.ts";
-import { depsCacheArgs, detectEngine, ensureBaseImage, containerFailureMessage, resourceLimitArgs, sh, toolchainOomIn } from "../lib/containers.ts";
+import { depsCacheArgs, detectEngine, ensureBaseImage, containerFailureMessage, resourceLimitArgs, sh, guardExecutionError } from "../lib/containers.ts";
 import { fileSha256, GUARD_STAMP_FILE, guardFingerprint, guardStampFreshness, type GuardStamp } from "../lib/guard-stamp.ts";
 import { imageExists, prepareTaskImage, sanitize } from "../lib/prepare.ts";
 import { EVALUATING_FILE, clearTransient, writeEvaluatingMarker } from "../lib/progress.ts";
@@ -223,12 +224,19 @@ function runChecksContainer(
     // kod sygnałowy nazywamy zamiast zgadywać.
     throw new Error(containerFailureMessage(result, memoryMb));
   }
-  const checks = JSON.parse(readFileSync(join(trialDir, "checks.json"), "utf8")) as Record<string, { score: number; checks?: Array<{ name: string; exit: number; log_tail?: string }> }>;
+  return checkedScores(join(trialDir, "checks.json"), refs);
+}
+
+function checkedScores(path: string, refs: string[]) {
+  const checks = JSON.parse(readFileSync(path, "utf8")) as Record<string, { score: number; checks?: Array<{ name: string; exit: number; log_tail?: string }> }>;
   // OOM kompilatora/instalacji w guardzie wyzerowałby miarę pracy z winy
   // maszyny — ocena się nie liczy, próba czeka na powtórkę oceny.
-  const oom = toolchainOomIn(checks);
-  if (oom) throw new Error(oom);
-  return new Map(refs.map((ref) => [ref, checks[ref]?.score ?? 0]));
+  const issue = guardExecutionError(checks);
+  if (issue) throw new Error(issue);
+  for (const ref of refs) {
+    if (!Number.isFinite(checks[ref]?.score) || !checks[ref]?.checks?.length) throw new Error(ref + ": brak wyniku guarda");
+  }
+  return new Map(refs.map((ref) => [ref, checks[ref]!.score]));
 }
 
 /**
@@ -308,7 +316,7 @@ export async function evaluateCommand(args: string[]): Promise<number> {
 
     const judgeIdentity = underlyingModel(config.judge.model);
     for (const { meta } of attempts) {
-      if (!meta.quota && !meta.infra_failure && judgeIdentity && underlyingModel(meta.identity?.model ?? meta.model) === judgeIdentity)
+      if (!meta.quota && !exclusion(meta) && judgeIdentity && underlyingModel(meta.identity?.model ?? meta.model) === judgeIdentity)
         throw new Error(`${meta.model}: model sędziego jest taki sam jak oceniany`);
     }
     const verdictRaw = opts.verdict ? readFileSync(opts.verdict, "utf8") : null;
@@ -345,10 +353,8 @@ export async function evaluateCommand(args: string[]): Promise<number> {
     for (const { dir, meta } of attempts) {
       const label = `${meta.task} × ${meta.model} × próba ${meta.trial}`;
       if (meta.quota) continue;
-      if (meta.infra_failure) {
-        const why = meta.resource_kill
-          ? "próba zabita sygnałem (nieinterpretowalna — patrz signal.json)"
-          : "awaria infrastruktury w bench attempt, nie ma czego oceniać";
+      if (exclusion(meta)) {
+        const why = exclusion(meta);
         console.error(`skip:  ${label} — ${why}`);
         continue;
       }
@@ -448,8 +454,7 @@ export async function evaluateCommand(args: string[]): Promise<number> {
             }
             const verdict = guardStampFreshness(stamp, fingerprint, fileSha256(checksPath));
             if (verdict.fresh) {
-              const checks = JSON.parse(readFileSync(checksPath, "utf8")) as Record<string, { score: number }>;
-              refScores = new Map(nonJudgeRefs.map((ref) => [ref, checks[ref]?.score ?? 0]));
+              refScores = checkedScores(checksPath, nonJudgeRefs);
               reused = true;
               console.log(`info:  guardy z ${relative(root, checksPath) || checksPath} (świeże) — bez ponownego uruchomienia (--rerun-guards wymusza)`);
             } else {

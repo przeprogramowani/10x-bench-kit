@@ -134,8 +134,8 @@ needs them.
 
 | Concept | Skill | Example prompts | What you get |
 |---|---|---|---|
-| **Create task** — what we measure | [bench-create-task](.agents/skills/bench-create-task/SKILL.md) | “Use bench-create-task.” · “Use bench-create-task to turn PR #412 into a task.” · “Use bench-create-task to build the pending backlog.” | Tasks taken from your real work, in a short conversation. Name a PR or commit and the agent finds it and confirms it with you; name nothing and a cheap subagent reviews the last quarter and proposes 3–5 candidates (a bugfix, a feature, a refactor) for you to pick from. A merged change with tests becomes a task, with its tests as the hidden grader. Orders tied to a decision land in `tasks/backlog.md`. Building is static (task files, rubric, `reports/<task>-build.md`, a green `bench validate`); the first run proves the task on its pin before paying for attempts. |
-| **Evaluate** — run models and judge them | [bench-evaluate](.agents/skills/bench-evaluate/SKILL.md) | “Use bench-evaluate to compare our configured models within the budget.” · “A new model came out — measure it against what we use.” | Preflight (setup, keys, engine), preserved attempts, new tasks proven on their pin, evaluation with guards plus an API judge on the diff, estimated paid spend, pass counts per task × model. |
+| **Create task** — what we measure | [bench-create-task](.agents/skills/bench-create-task/SKILL.md) | “Use bench-create-task.” · “Use bench-create-task to turn PR #412 into a task.” · “Use bench-create-task to build the pending backlog.” | Tasks taken from your real work, in a short conversation. Name a PR or commit and the agent finds it and confirms it with you; name nothing and a cheap subagent reviews the last quarter and proposes 3–5 candidates (a bugfix, a feature, a refactor) for you to pick from. A merged change with tests becomes a task, with its tests as the hidden grader. Orders tied to a decision land in `tasks/backlog.md`. Building is static (task files, rubric, `reports/<task>-build.md`, a green `bench validate`); the first run checks both the pin and merged commit before paying for attempts. |
+| **Evaluate** — run models and judge them | [bench-evaluate](.agents/skills/bench-evaluate/SKILL.md) | “Use bench-evaluate to compare our configured models within the budget.” · “A new model came out — measure it against what we use.” | Preflight (setup, keys, engine), preserved attempts, PR tasks verified against the pin and merged commit, evaluation with guards plus an API judge on the diff, estimated paid spend, pass counts per task × model. |
 | **Analysis** — what it means | [bench-analysis](.agents/skills/bench-analysis/SKILL.md) | “Use bench-analysis to show which model and tool we should use for bugfixes.” · “Why did model X fail here?” | An agent-supported analysis in conversation, ending in a one-page HTML verdict. It covers pass rate with uncertainty, cost per acceptable result and review burden; class × model comparisons that count tasks, not trials; whether a difference is actually resolved; and what your task set can resolve and how many tasks a closer call needs. |
 
 **Why mining matters:** comparing two models on the same tasks resolves
@@ -163,6 +163,52 @@ Raising the budget requires your approval.
 Skill links point to this template's `.agents/skills/` directory. Init
 installs them in the directory appropriate for your selected tool; the
 selection is recorded in `.bench-kit/instance.json`.
+
+## What happens before a paid attempt
+
+`bench validate --assert` runs each PR task on the pin and the merged
+SHA from the backlog or build report. The pin must pass repository
+checks and produce evidence of the expected test failure. The merged
+change must pass every deterministic guard. A diagnostic can establish
+that a test ran, but only reviewing it against the prompt can establish
+that it asks for the right thing. Static validation flags some literal
+comparisons for that review.
+
+`bench run` and direct `bench attempt` reuse local evidence in
+`.bench-tmp/proofs/` while task, guards, commits, environment image,
+context policy and resource settings match. Explicit validation refreshes
+it. A missing SHA blocks PR tasks. Tasks without a PR reference retain
+the pin-only workflow. Dry runs still require no containers.
+
+For Node projects, verification checks numeric Node majors and exact
+npm, pnpm or Yarn versions declared in `packageManager`. The project
+tools must already work offline. Install shared tools in
+`environment/Dockerfile`. When pins use different Node majors,
+`.nvmrc` or `.node-version` selects `/opt/bench/node-<major>/bin`
+ahead of the normal PATH. For example, an instance with a Node 22 pin
+and pnpm 11.20.0 can add the following image layers. Match the actual
+versions to the repo and verify their compatibility.
+
+```dockerfile
+ARG BENCH_BASE
+FROM ${BENCH_BASE}
+RUN npm install -g pnpm@11.20.0
+COPY --from=node:22.14.0-bookworm-slim /usr/local/bin/node /opt/bench/node-22/bin/node
+```
+
+Use the existing task `prepare` for pin-specific dependencies. Keep
+setup failures visible by printing `[bench] SETUP_FAILED` and exiting
+nonzero. For test frameworks without recognizable failure diagnostics,
+emit `[bench] TEST_FAILED` only after identifying a failed test.
+
+The first round of each task completes before repeats start. It uses
+the requested trial count. Check `health` in `bench run status --json`
+and analysis before acting on rankings. Repeated timeouts or a PR guard
+failing in a majority of trials across models warrant investigation.
+Timeouts keep their partial patches and normal evaluation. Excluded
+attempts can still incur charges. Historical aggregates can change when
+a previously scored attempt carries a provider error flag. Standalone
+results without attempt metadata cannot be checked for that flag.
 
 ## What an instance keeps
 

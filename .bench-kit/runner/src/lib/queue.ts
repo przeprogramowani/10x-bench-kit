@@ -47,6 +47,10 @@ export interface JobResult {
 }
 
 export interface Job {
+  failure_kind?: string;
+  idle_s?: number | null;
+  timed_out?: boolean;
+  wall_duration_s?: number;
   /** `<zadanie>__<model>__t<n>` — nazwa logów w jobs/. */
   id: string;
   task: string;
@@ -321,3 +325,26 @@ export const readText = (path: string): string => {
     return "";
   }
 };
+
+/** One first round per task, inside the planned matrix. No extra trials. */
+export function calibrationPending(job: Job, jobs: Job[]): boolean {
+  return job.trial > 1 && jobs.some(other => other.task === job.task && other.trial === 1 && !TERMINAL_PHASES.includes(other.phase));
+}
+
+export function runHealth(jobs: Job[]) {
+  const warnings: string[] = [];
+  const timeouts = jobs.filter(j => j.timed_out);
+  for (const model of new Set(timeouts.map(j => j.model))) {
+    const n = timeouts.filter(j => j.model === model).length;
+    if (n >= 2) warnings.push(`${model}: ${n} × timeout — sprawdź logi CLI`);
+  }
+  for (const task of new Set(jobs.map(j => j.task))) {
+    const rows = jobs.filter(j => j.task === task && j.result);
+    const failed = rows.filter(j => j.result?.pass_reason.includes("tests/" + task + "-pr"));
+    if (new Set(failed.map(j => j.model)).size >= 2 && failed.length > rows.length / 2)
+      warnings.push(`${task}: guard PR czerwony w ${failed.length}/${rows.length} ocenach na wielu modelach — porównaj przypadki z promptem`);
+  }
+  const failures = jobs.filter(j => j.phase === "failed").length;
+  if (failures) warnings.push(`${failures} awarii wykonania lub oceny`);
+  return { status: warnings.length ? "review" : jobs.every(j => j.phase === "done" && j.result) ? "complete" : "incomplete", timeouts: timeouts.length, warnings };
+}

@@ -1,3 +1,4 @@
+import { projectCommand } from "./environment.ts";
 /**
  * Stan startowy zadania i asercje poza pełnym runem — fundament
  * `bench assert` oraz weryfikacji referencyjnej w `bench validate --assert`.
@@ -13,7 +14,7 @@ import { cpSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { containerFailureMessage, depsCacheArgs, must, removeTree, resourceLimitArgs, sh, toolchainOomIn } from "./containers.ts";
+import { containerFailureMessage, depsCacheArgs, must, removeTree, resourceLimitArgs, sh, guardExecutionError } from "./containers.ts";
 import { fetchPin, initWorkspace } from "./pin-source.ts";
 import { readYamlFile } from "./instance.ts";
 import { CheckFileSchema } from "../schemas/check.ts";
@@ -107,9 +108,8 @@ export function applyPrepare(engine: string, image: string, workspace: string, p
       // pobierał całe drzewo pakietów od nowa (ten sam lockfile = ten sam wynik).
       ...depsCacheArgs(opts.depsCache ?? false),
       image,
-      "bash",
-      "-c",
-      `cd /workspace && ( ${prepare} ) && git add -A && git -c user.name=bench -c user.email=bench@local commit -q --allow-empty -m "bench: prepare środowiska zadania"`,
+      ...projectCommand(workspace, "bash", "-c",
+      `cd /workspace && ( ${prepare} ) && git add -A && git -c user.name=bench -c user.email=bench@local commit -q --allow-empty -m "bench: prepare środowiska zadania"`),
     ],
     "task.prepare na stanie startowym",
     { timeout: 1_800_000 },
@@ -140,8 +140,7 @@ function runEvaluateContainer(engine: string, root: string, image: string, works
       ...depsCacheArgs(opts.depsCache !== false),
       ...mounts,
       image,
-      "node",
-      "/bench/evaluate.mjs",
+      ...projectCommand(workspace, "node", "/bench/evaluate.mjs"),
     ],
     { timeout: 3_600_000 },
   );
@@ -172,8 +171,8 @@ export function runAssertions(
       throw new Error(containerFailureMessage(result));
     }
     const outcomes = JSON.parse(readFileSync(join(outDir, "checks.json"), "utf8")) as Record<string, AssertionOutcome>;
-    const oom = toolchainOomIn(outcomes);
-    if (oom) throw new Error(oom);
+    const issue = guardExecutionError(outcomes);
+    if (issue) throw new Error(issue);
     return outcomes;
   } finally {
     // checks.json pisze kontener — może nie należeć do użytkownika hosta.
@@ -240,8 +239,8 @@ function runBatchIn(
   }
   const raw = JSON.parse(readFileSync(batchPath, "utf8")) as Record<string, BatchEntry>;
   for (const entry of Object.values(raw)) {
-    const oom = entry.outcomes ? toolchainOomIn(entry.outcomes) : null;
-    if (oom) throw new Error(oom);
+    const issue = entry.outcomes ? guardExecutionError(entry.outcomes) : null;
+    if (issue) throw new Error(issue);
   }
   const results: Record<string, BatchEntry> = {};
   for (const [index, patch] of patches.entries()) {

@@ -190,11 +190,15 @@ const TOOLCHAIN_OOM = [
   /\b(npm|yarn|pnpm)\b[^\n]*\b(ci|install)\b[^\n]*\b(exit|code) 137\b/,
 ];
 
-/** Opis OOM narzędzia budowania w wynikach guardów (checks.json) albo null. */
-export function toolchainOomIn(outcomes: Record<string, { checks?: Array<{ name: string; exit: number; log_tail?: string }> } | undefined>): string | null {
+/** Błędy wykonania guardów obejmują awarie instalacji i OOM narzędzi. */
+export function guardExecutionError(outcomes: Record<string, { checks?: Array<{ name: string; exit: number; log_tail?: string }> } | undefined>): string | null {
   for (const [ref, outcome] of Object.entries(outcomes)) {
     for (const check of outcome?.checks ?? []) {
       if (check.exit === 0) continue;
+      const diagnostic = (check.log_tail ?? "").split("\n").find(l =>
+        /^(?:instalacja nie przeszła:|\[bench\] (?:SETUP_FAILED|TIMEOUT)|(?:bash|sh|\/bin\/(?:ba)?sh): .*: (?:command )?not found$|ERR_PNPM_FETCH_|npm error code (?:EAI_AGAIN|ENETUNREACH|ECONNRESET|ETIMEDOUT))/.test(l.trim()));
+      if (diagnostic || [-1, 126, 127, 137].includes(check.exit))
+        return `${ref} › ${check.name}: nie udało się wykonać guarda (exit ${check.exit}) — ${diagnostic ?? (check.log_tail ?? "").slice(-400)}`;
       const line = (check.log_tail ?? "").split("\n").find((l) => TOOLCHAIN_OOM.some((re) => re.test(l)));
       if (line) {
         return (

@@ -6,6 +6,21 @@ porównywalności wyników — dashboard nie miesza wyników sprzed i po takim
 release. Zmiany łamiące schemat `task.yaml` lub `bench.config.yaml` zawsze
 są `[scoring-breaking]` i wymagają noty migracyjnej.
 
+## 0.45.0 — 2026-12-12
+
+**Wiarygodność pomiaru przed uruchomieniem i podczas analizy.**
+Neutralny dla bramki zaliczenia, wersji scoringu i stempli ery.
+Korekta wykluczeń może zmienić historyczne agregaty, gdy zachowana
+próba sygnalizuje awarię dostawcy mimo zapisanego wyniku.
+
+- Zadania z PR wymagają SHA zmergowanej zmiany. Runner sprawdza pin,
+  referencję oraz wersje narzędzi Node przed płatną próbą.
+- Po pierwszej rundzie zadania ruszają powtórzenia. Status i analiza
+  wskazują powtarzające się timeouty i porażki guarda na wielu modelach.
+- Awaria dostawcy po ponowieniu wyklucza ocenę. Kod sygnału ma
+  pierwszeństwo przed diagnostyką OpenCode. Zachowane próby i wyniki
+  pozostają bez zmian.
+
 ## 0.44.0 — 2026-12-12
 
 **Środki dostawcy, awarie środowiska i jakość zaliczonych prób.**

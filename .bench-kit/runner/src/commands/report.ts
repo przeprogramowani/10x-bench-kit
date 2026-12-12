@@ -1,3 +1,4 @@
+import { exclusion } from "../lib/eligibility.ts";
 import { paidTotal } from "../lib/billing.ts";
 /**
  * bench report — agreguje result.json prób runu do danych leaderboardu.
@@ -20,7 +21,7 @@ import { paidTotal } from "../lib/billing.ts";
  * Użycie: bench report --run <dir> [--out <plik>] [--root <dir>]
  */
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join, resolve, relative, sep } from "node:path";
 import { findInstanceRoot, loadConfig } from "../lib/instance.ts";
 import { eraKey } from "../lib/era.ts";
 import { ResultSchema, type Result } from "../schemas/result.ts";
@@ -45,21 +46,27 @@ function parseArgs(args: string[]): Options | null {
   return opts;
 }
 
-function findResults(runDir: string): Result[] {
+function findResults(runDir: string, root: string) {
   const results: Result[] = [];
+  const excluded: Result[] = [];
   const walk = (dir: string) => {
+    const local = join(dir, "attempt.json");
+    const rel = relative(join(root, "results"), dir);
+    const meta = existsSync(local) ? local : rel.split(sep)[0] !== ".." ? join(root, "attempts", rel, "attempt.json") : null;
+    const invalid = meta && existsSync(meta) && exclusion(JSON.parse(readFileSync(meta, "utf8")));
     for (const name of readdirSync(dir)) {
+      if (name === "workspace" && existsSync(local)) continue;
       const full = join(dir, name);
       if (statSync(full).isDirectory()) walk(full);
       else if (name === "result.json") {
         const parsed = ResultSchema.safeParse(JSON.parse(readFileSync(full, "utf8")));
-        if (parsed.success) results.push(parsed.data);
+        if (parsed.success) (invalid ? excluded : results).push(parsed.data);
         else console.error(`warn:  pomijam niepoprawny ${full}`);
       }
     }
   };
   walk(runDir);
-  return results;
+  return { results, excluded };
 }
 
 function median(values: number[]): number {
@@ -100,8 +107,9 @@ export async function reportCommand(args: string[]): Promise<number> {
   try {
     const config = loadConfig(root);
     const threshold = config.defaults.pass_threshold;
-    const results = findResults(opts.run);
-    if (results.length === 0) throw new Error(`brak result.json w ${opts.run} — najpierw \`bench evaluate\``);
+    const { results, excluded } = findResults(opts.run, root);
+    const billed = [...results, ...excluded];
+    if (billed.length === 0) throw new Error(`brak result.json w ${opts.run} — najpierw \`bench evaluate\``);
 
     // grupowanie: era (krotka stamps, klucz z lib/era.ts) →
     // (model × zadanie) → próby.
@@ -125,13 +133,14 @@ export async function reportCommand(args: string[]): Promise<number> {
       cost_scope: "trials",
       // Koszt nieznany (cost_source null) nie jest zerem — poza sumą i medianą,
       // policzony osobno.
-      total_paid_usd: paidTotal(results),
-      total_cost_usd: results.filter((r) => r.cost_source !== null).reduce((acc, r) => acc + r.cost_usd, 0),
-      unknown_cost_trials: results.filter((r) => r.cost_source === null).length,
+      excluded_trials: excluded.length,
+      total_paid_usd: paidTotal(billed),
+      total_cost_usd: billed.filter((r) => r.cost_source !== null).reduce((acc, r) => acc + r.cost_usd, 0),
+      unknown_cost_trials: billed.filter((r) => r.cost_source === null).length,
       // Koszt sędziego jako osobna pozycja — nie dokleja się do kosztu
       // modelu, ale przy tanich modelach bywa porównywalny z kosztem próby.
-      total_judge_cost_usd: results.some((r) => typeof r.judge_cost_usd === "number")
-        ? results.reduce((acc, r) => acc + (r.judge_cost_usd ?? 0), 0)
+      total_judge_cost_usd: billed.some((r) => typeof r.judge_cost_usd === "number")
+        ? billed.reduce((acc, r) => acc + (r.judge_cost_usd ?? 0), 0)
         : null,
       trials: results.length,
       eras: [...eras.values()].map(({ stamps, cells }) => ({
@@ -171,7 +180,7 @@ export async function reportCommand(args: string[]): Promise<number> {
 
     const judgeCostNote =
       report.total_judge_cost_usd !== null ? ` + sędzia $${report.total_judge_cost_usd.toFixed(4)}` : "";
-    console.log(`bench report: ${results.length} prób, ${eras.size} era(y), koszt prób $${report.total_cost_usd.toFixed(4)}${judgeCostNote}, płatne próby USD ${report.total_paid_usd?.toFixed(4) ?? "?"}`);
+    console.log(`bench report: ${results.length} prób, ${excluded.length} wykluczonych, ${eras.size} era(y), koszt prób $${report.total_cost_usd.toFixed(4)}${judgeCostNote}, płatne próby USD ${report.total_paid_usd?.toFixed(4) ?? "?"}`);
     for (const era of report.eras) {
       for (const row of era.rows) {
         console.log(

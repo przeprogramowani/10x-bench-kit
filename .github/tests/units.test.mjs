@@ -1207,3 +1207,110 @@ test("resume checks profile identity before clearing the environment breaker", a
   assert.match(result.stderr, /nową nazwę profilu/);
   assert.deepEqual(readRun(root, id), run);
 });
+
+test("OpenCode: code in tool output cannot override a signal or manufacture a provider error", async () => {
+  const {detectProviderError} = await command("attempt.ts");
+  const {exclusion} = await lib("eligibility.ts");
+  const dir = tempDir("bench-provider-");
+  const detect = (log, agent_exit = 1) => {
+    writeFileSync(join(dir,"agent.log"),log);
+    return detectProviderError(dir, {agent_exit, timed_out:false}, {harness:"opencode"});
+  };
+  const code = 'reportHandledFailure({status: 500});\nreturn json(500, {error:"Internal server error"});';
+  assert.equal(detect(code),false);
+  assert.equal(detect(code,137),false);
+  const api = '\x1b[91m\x1b[1mError: \x1b[0m{"name":"APIError","data":{"statusCode":429,"message":"Too many requests"}}';
+  assert.equal(detect(api),true);
+  assert.equal(detect(api,137),false);
+  assert.equal(detect(api,0),false);
+  assert.match(exclusion({provider_error:true,infra_failure:false}),/dostawcy/);
+  assert.equal(exclusion({infra_failure:false}),null);
+});
+
+test("PR proof rejects missing results, unrelated exit codes and broken toolchains", async () => {
+  const {evidence,mergedCommit} = await lib("proof.ts");
+  const {guardExecutionError} = await lib("containers.ts");
+  const ref = "tests/demo-pr";
+  const outcome = (log_tail,exit=1) => ({total:1,score:0,checks:[{name:"test",exit,log_tail}]});
+  assert.throws(() => evidence(ref,undefined,"fail"),/brak kompletu/);
+  assert.throws(() => evidence(ref,outcome("installation failed"),"fail"),/diagnostyki/);
+  assert.throws(() => evidence(ref,outcome("AssertionError: expected 2"),"pass"),/expected 2/);
+  assert.equal(evidence(ref,outcome("3 tests failed"),"fail").expected,"fail");
+  for (const failed of [outcome("",127),outcome("bash: line 1: pnpm: command not found"),outcome("[bench] SETUP_FAILED: npm ci"),outcome("",-1)]) {
+    assert.match(guardExecutionError({[ref]:failed}),/wykonać guarda/);
+  }
+  assert.equal(guardExecutionError({[ref]:outcome("AssertionError: expected 2")}), null);
+  const root = tempDir("proof-");
+  assert.equal(mergedCommit(root,"demo",{evaluation:["static/lint"]}),null);
+  assert.throws(() => mergedCommit(root,"demo",{evaluation:[ref]}),/SHA/);
+});
+
+test("calibration waits only for first-round jobs of the same task and surfaces clustered failures", async () => {
+  const {runHealth,calibrationPending} = await lib("queue.ts");
+  const row = {task:"demo",model:"m",trial:1,phase:"evaluating"};
+  const repeat = {...row,trial:2,phase:"queued"};
+  assert.equal(calibrationPending(repeat,[row]),true);
+  assert.equal(calibrationPending({...repeat,task:"another"},[row]),false);
+  const done = {...row,phase:"done",timed_out:true,result:{passed:false,pass_reason:"tests/demo-pr"}};
+  assert.equal(calibrationPending(repeat,[done]),false);
+  const health = runHealth([done,{...done,trial:2},{...done,model:"n",timed_out:false}]);
+  assert.equal(health.status,"review");
+  assert.equal(health.timeouts,2);
+  assert.equal(health.warnings.length,2);
+});
+
+test("legacy flagged failures stay out of historical reports and analysis, including a cell with no eligible trials", () => {
+  const root = planInstance();
+  const task = "demo-hello-bench";
+  for (const model of ["eligible","excluded"]) {
+    const dir = join(root,"results",task,model,"trial-1");
+    mkdirSync(dir,{recursive:true});
+    writeFileSync(join(dir,"result.json"),JSON.stringify({
+      model,task,trial:1,passed:true,total:1,scores:{static:1,tests:1,e2e:null,judge:1},
+      tokens:{input:1,output:1},cost_usd:1,cost_source:"config",duration_s:90,
+      stamps:{template_version:"1",task_hash:"a".repeat(64),judge_model:"other",rubric_version:"1"},
+    }));
+  }
+  const attempt = join(root,"attempts",task,"excluded","trial-1");
+  mkdirSync(attempt,{recursive:true});
+  writeFileSync(join(attempt,"attempt.json"),JSON.stringify({provider_error:true,infra_failure:false}));
+  const report = benchCli(["report","--run",join(root,"results"),"--root",root]);
+  assert.equal(report.status,0,report.stderr);
+  const data = JSON.parse(readFileSync(join(root,"results/report.json")));
+  assert.equal(data.trials,1);
+  assert.equal(data.total_paid_usd,2);
+  assert.equal(data.excluded_trials,1);
+  const summary = JSON.parse(execFileSync(process.execPath,[join(ROOT,".agents/skills/bench-analysis/summarize.mjs"),"--root",root]));
+  assert.equal(summary.health.status,"review");
+  assert.equal(summary.tasks[0].models.find(m=>m.model_dir==="excluded").trials,0);
+});
+
+test("historical status reads matching execution evidence without changing the saved job or adopting a replacement", async () => {
+  const {withLegacyDiagnostics} = await command("run.ts");
+  const root = tempDir("bench-status-");
+  const job = {task:"demo",model:"m",trial:1,phase:"done",dir:"trial-1",
+    started_at:"2026-01-01T10:00:00Z", finished_at:"2026-01-01T10:02:00Z", result:{passed:false}};
+  const original = {jobs:[job]};
+  mkdirSync(join(root,job.dir));
+  const save = finished_at => writeFileSync(join(root,job.dir,"attempt.json"),JSON.stringify({
+    task:job.task,model:job.model,trial:1,provider_error:true,finished_at,
+  }));
+  save("2026-01-01T10:01:00Z");
+  const corrected = withLegacyDiagnostics(root,original).jobs[0];
+  assert.equal(corrected.phase,"failed");
+  assert.equal(corrected.result,null);
+  assert.equal(job.phase,"done");
+  save("2026-01-01T11:01:00Z");
+  assert.deepEqual(withLegacyDiagnostics(root,original),original);
+});
+
+test("environment selection accepts numeric pins only and flags serialized literal checks for review", async () => {
+  const {nodeBin,guardAudit} = await lib("environment.ts");
+  const root = tempDir("bench-env-");
+  writeFileSync(join(root,".nvmrc"),"22.14.0\n");
+  assert.equal(nodeBin(root),"/opt/bench/node-22/bin");
+  writeFileSync(join(root,".nvmrc"),"22; echo extra");
+  assert.equal(nodeBin(root),null);
+  writeFileSync(join(root,"export.test.ts"),`expect(output).toContain('title: "a "b""');\nexpect(count).toBe(5);`);
+  assert.deepEqual(guardAudit(root),["export.test.ts:1"]);
+});

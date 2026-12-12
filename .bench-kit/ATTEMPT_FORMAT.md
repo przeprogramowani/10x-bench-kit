@@ -169,6 +169,12 @@ i nie jest częścią kontraktu próby.
   ten sam model w innym CLI to osobna komórka macierzy. Brak pola =
   próba sprzed harnessów (OpenCode). Pole jest addytywne — `format`
   pozostaje `1`.
+- Opcjonalne pola formatu 1 w `attempt.json` obejmują identyfikator
+  obrazu środowiska `environment_id`, czas bez zmiany aktywności
+  przy ostatnim odczycie pulsu `idle_s` (null przy braku danych)
+  i `failure_kind` (`signal`, `provider`, `harness`, `container`,
+  `stopped`, `timeout`). Timeout pozostaje oceniany. Dane o środowisku
+  pomagają wykryć różnice między próbami i nie zmieniają stempla ery.
 - **Atrybucja awarii**: `infra_failure`/`resource_kill`/`provider_error`
   w `attempt.json` wyłączają próbę z oceny zamiast wliczać zero do
   median; `bench evaluate` pomija je z warningiem. Awaria harnessu to też

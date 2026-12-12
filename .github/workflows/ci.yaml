@@ -48,6 +48,14 @@ jobs:
         run: node --test .github/tests/mining.test.mjs
       - name: testy jednostkowe (harness, wycena, ery, statystyka decyzji)
         run: node --experimental-strip-types --test .github/tests/units.test.mjs
+      - name: Two-sided proof in Docker (local repository, no API calls)
+        run: |
+          docker build -q -t bench-proof:ci -f - .bench-kit/docker <<'DOCKER'
+          FROM node:26-bookworm-slim
+          COPY evaluate.mjs /bench/evaluate.mjs
+          WORKDIR /workspace
+          DOCKER
+          BENCH_TEST_IMAGE=bench-proof:ci node --test .github/tests/proof.docker.mjs
       - name: bench validate --offline (template z placeholderami)
         run: npm run bench --prefix .bench-kit/runner --silent -- validate --offline --root "$GITHUB_WORKSPACE"
 
