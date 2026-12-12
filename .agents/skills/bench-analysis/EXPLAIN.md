@@ -80,6 +80,11 @@ Everything is local — no artifact downloads, no retention windows:
 
 ### 1. Scope the evidence (always first)
 
+Use the saved profile ID for the trial path. Read the original concrete
+model and auth from `identity` when present. Legacy attempts use the direct
+API ID. Check `cost_source` and `paid_source` before explaining a zero or
+unknown charge. Keep quota archives outside scored trial counts.
+
 Locate what you are diagnosing on disk. The default is unambiguous:
 `results/` in the repo for scores, `attempts/` for the evidence chain
 — confirm in one sentence what you are taking (a path given by the

@@ -111,8 +111,11 @@ One entry per candidate, per BACKLOG_TEMPLATE.md.
   Evaluation axis (what reviewers asked for or pushed back on),
   Description (intent only).
 - **Confirmed by the user, once per batch:** Class (from the class
-  hint) and Decision (default: "can <cheapest model in defaults.models>
-  replace <the strongest> on <class> in this repo?").
+  hint) and Decision. Use the selected IDs from `defaults.models`,
+  including profile names. When comparable prices are known, the default
+  decision asks whether the cheapest model can replace the strongest on
+  this class. Never infer price from a simulated subscription payment.
+  Keep profile and billing details out of the task prompt and guards.
 
 Show the batch as one table and write it after the user accepts.
 

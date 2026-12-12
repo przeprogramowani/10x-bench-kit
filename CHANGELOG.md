@@ -24,6 +24,9 @@ identyfikatory modeli i zachowane wyniki API działają bez migracji.
 - Budżet i projekcja używają `paid_usd`. Raporty pokazują dodatkowy
   wydatek osobno od porównawczego kosztu API i opłat sędziego.
   Nieznana projekcja płatnych prób blokuje start z limitem.
+- README template’u i nowych instancji zawierają przykład profili.
+  AGENTS.md i skille opisują symulację, dobór profilu i raportowanie
+  kosztów. Istniejące pliki README i konfiguracje pozostają bez zmian.
 
 ## 0.42.0 — 2026-11-27
 

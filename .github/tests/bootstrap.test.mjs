@@ -25,6 +25,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -624,4 +625,39 @@ test("update: wycofane workflowy (bench-run/bench-cell) znikają, gdy nowy templ
     "name: leaderboard (0.2.0)\n",
   );
   assert.equal(response.zones.workflows.removed, 2);
+});
+
+test("README profile examples validate, keep live defaults and preserve instance data on repair", async () => {
+  const { parse } = createRequire(import.meta.url)(REAL_YAML);
+  const { BenchConfigSchema } = await import("../../.bench-kit/runner/src/schemas/config.ts");
+  const { resolveModel, subscriptionBlock } = await import("../../.bench-kit/runner/src/lib/harness.ts");
+  const { target, template } = initInstance();
+  const base = parse(readFileSync(join(REPO_ROOT, "bench.config.yaml"), "utf8"));
+  const example = dir => {
+    const readme = readFileSync(join(dir, "README.md"), "utf8");
+    const block = readme.match(/```yaml\n(model_profiles:[\s\S]*?)\n```/);
+    assert.ok(block, "missing model_profiles YAML example");
+    const patch = parse(block[1]);
+    return BenchConfigSchema.parse({ ...base, ...patch, defaults: { ...base.defaults, ...patch.defaults } });
+  };
+  const config = example(target);
+  assert.deepEqual(config, example(REPO_ROOT));
+  assert.equal(base.model_profiles, undefined);
+  assert.equal(config.judge.model, base.judge.model);
+  for (const id of config.defaults.models) {
+    assert.equal(subscriptionBlock(resolveModel(id, config)), null);
+  }
+  const planning = Object.keys(config.model_profiles).map(id => resolveModel(id, config)).filter(subscriptionBlock);
+  assert.deepEqual(planning.map(s => s.harness).sort(), ["claude-code", "codex"]);
+  assert.ok(planning.every(s => s.route === "native"));
+
+  const path = join(target, "bench.config.yaml");
+  const saved = JSON.stringify(config, null, 2);
+  writeFileSync(path, saved);
+  const readme = join(target, "README.md");
+  writeFileSync(readme, "# Local benchmark\n");
+  const response = runBootstrap(baseRequest(template, target));
+  assert.equal(response.mode, "repair");
+  assert.equal(readFileSync(path, "utf8"), saved);
+  assert.equal(readFileSync(readme, "utf8"), "# Local benchmark\n");
 });

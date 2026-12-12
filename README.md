@@ -39,31 +39,44 @@ reject this override to keep routing explicit.
 
 ### Choose authentication per model
 
-Use a short name wherever you would use a model ID. Names and direct IDs
-can share the same list. Each name gets its own trial history.
+Existing model IDs use API keys. To name a route, add an optional
+`model_profiles` map to `bench.config.yaml`. The concrete `model` selects
+the CLI and provider. The required `auth` field selects `api_key` or
+`subscription`. No subscription tier or account name is needed.
+
+Merge this example into the existing config. Keep the other fields in
+`defaults`. The example keeps the default run executable with API keys.
 
 ```yaml
 model_profiles:
   sonnet-api: { model: "claude-code:claude-sonnet-5", auth: api_key }
-  sonnet-max: { model: "claude-code:claude-sonnet-5", auth: subscription }
-  codex-plus: { model: "codex:gpt-5.1-codex", auth: subscription }
+  sonnet-sub: { model: "claude-code:claude-sonnet-5", auth: subscription }
+  codex-sub: { model: "codex:gpt-5.1-codex", auth: subscription }
 
 defaults:
-  models: [sonnet-api, sonnet-max, codex-plus, "codex:gpt-5.1-codex"]
+  models: [sonnet-api, "codex:gpt-5.1-codex"]
 ```
 
-**Subscription profiles are for planning only.** `bench run --dry-run`
-assumes full coverage and shows the equivalent API price separately.
-Live commands refuse a plan containing pending subscription trials before
-dispatch. Use `--models sonnet-api,codex:gpt-5.1-codex` to run the API
-subset. Claude Max and Codex Plus/Pro each need a verified isolated
-login and proof that paid overages are disabled before activation.
-The judge continues to use its own API configuration.
+Both `defaults.models` and `--models` accept a mix of profile names and
+direct IDs. To compare routes without spending money, ask your agent for a plan.
+
+> Use bench-evaluate to dry-run sonnet-api, sonnet-sub, codex-sub and
+> codex:gpt-5.1-codex. Show the CLI, auth and projected spend for each.
+
+**Subscription profiles are for planning only.** Only native Claude Code
+and Codex support this simulation. A dry run assumes full coverage.
+It cannot verify login, remaining quota or overage protection. If any
+pending trial uses a subscription, live execution refuses the whole plan
+before dispatch. There is no automatic API fallback. A subscription in
+`defaults.models` also makes `bench doctor` flag the default matrix as
+unready. Keep `judge.model` a separate, concrete API model ID.
 
 Keep credentials in the host environment. Each trial receives the selected
 provider key. Codex prefers `CODEX_API_KEY` over `OPENAI_API_KEY`. For a
 custom OpenCode provider such as `acme/model`, use `ACME_API_KEY`.
-Use a fresh profile name when changing the model or authentication.
+Choose a name starting with a lowercase letter, followed by lowercase
+letters, digits, underscores or hyphens. Each name has its own history.
+Reuse it for top-ups. Changing the model or auth requires a new name.
 Pricing entries can use either the profile name or the concrete model ID,
 with the profile taking precedence.
 
@@ -116,7 +129,7 @@ needs them.
 | Concept | Skill | Example prompts | What you get |
 |---|---|---|---|
 | **Create task** — what we measure | [bench-create-task](.agents/skills/bench-create-task/SKILL.md) | “Use bench-create-task.” · “Use bench-create-task to turn PR #412 into a task.” · “Use bench-create-task to build the pending backlog.” | Tasks taken from your real work, in a short conversation. Name a PR or commit and the agent finds it and confirms it with you; name nothing and a cheap subagent reviews the last quarter and proposes 3–5 candidates (a bugfix, a feature, a refactor) for you to pick from. A merged change with tests becomes a task, with its tests as the hidden grader. Orders tied to a decision land in `tasks/backlog.md`. Building is static (task files, rubric, `reports/<task>-build.md`, a green `bench validate`); the first run proves the task on its pin before paying for attempts. |
-| **Evaluate** — run models and judge them | [bench-evaluate](.agents/skills/bench-evaluate/SKILL.md) | “Use bench-evaluate to compare our configured models within the budget.” · “A new model came out — measure it against what we use.” | Preflight (setup, keys, engine), preserved attempts, new tasks proven on their pin, evaluation with guards plus an API judge on the diff, actual spend, pass counts per task × model. |
+| **Evaluate** — run models and judge them | [bench-evaluate](.agents/skills/bench-evaluate/SKILL.md) | “Use bench-evaluate to compare our configured models within the budget.” · “A new model came out — measure it against what we use.” | Preflight (setup, keys, engine), preserved attempts, new tasks proven on their pin, evaluation with guards plus an API judge on the diff, estimated paid spend, pass counts per task × model. |
 | **Analysis** — what it means | [bench-analysis](.agents/skills/bench-analysis/SKILL.md) | “Use bench-analysis to show which model and tool we should use for bugfixes.” · “Why did model X fail here?” | An agent-supported analysis in conversation, ending in a one-page HTML verdict. It covers pass rate with uncertainty, cost per acceptable result and review burden; class × model comparisons that count tasks, not trials; whether a difference is actually resolved; and what your task set can resolve and how many tasks a closer call needs. |
 
 **Why mining matters:** comparing two models on the same tasks resolves
@@ -136,7 +149,9 @@ flat list of paths. If you configure leaderboard publication, pushing
 committed results triggers its rebuild.
 
 The configured `defaults.max_cost_usd` limits the measurement run.
-Skills project cost before execution and report actual spend afterwards.
+Skills project paid spend before execution and report it afterwards.
+A charge marked `estimate` uses model prices. Check the provider invoice
+for the amount billed.
 Raising the budget requires your approval.
 
 Skill links point to this template's `.agents/skills/` directory. Init
@@ -149,7 +164,7 @@ selection is recorded in `.bench-kit/instance.json`.
 |---|---|
 | `tasks/` | Backlog and tasks: pinned starting points and prompts. |
 | `evaluation-pool/` | Rubrics and execution guards, isolated from the agent solving the task. |
-| `bench.config.yaml` | Base repositories, models, judge, budgets, and run defaults. |
+| `bench.config.yaml` | Base repositories, optional model profiles, judge, budgets and run defaults. |
 | `attempts/` | Preserved trials: workspace, patch, agent log, and execution metrics. |
 | `results/` | Evaluated results and verdicts, versioned by you in git. |
 | `reports/` | Task-build evidence for review. |
@@ -173,6 +188,12 @@ the task itself requires new attempts. Results carry task, rubric, and
 judge version information and are comparable only within the same era.
 Scoring changes require evidence and a PR that explains their impact on
 comparability.
+
+A result keeps its profile name in `model` and its resolved model and auth
+in `identity`. Results from before profiles use the original API model ID.
+Compare reliability first, then API-equivalent cost per pass. Session time
+excludes queue waits and judging. Unknown cost stays unknown even when a
+legacy result stores a zero placeholder with `cost_source: null`.
 
 For artifact details, see the [attempt format](.bench-kit/ATTEMPT_FORMAT.md).
 

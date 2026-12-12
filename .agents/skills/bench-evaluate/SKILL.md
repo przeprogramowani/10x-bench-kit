@@ -15,8 +15,6 @@ description: >-
 
 # bench-evaluate — run and evaluate
 
-Use profile names unchanged in `--models`. Show the CLI, concrete model and `auth` for each. Subscription dry runs assume full coverage and cannot dispatch yet. Keep the same profile ID for top-ups and a fresh ID for any change of model or auth. Budget against paid spend. Report API-equivalent cost and judge charges separately.
-
 The second of three skills: create task (bench-create-task) →
 **evaluate** (this one) → analysis (bench-analysis).
 
@@ -31,18 +29,20 @@ preflight → scope + cost → bench run (background; status on demand) → hand
 
 ## Hard rules
 
-1. **Budget, not consent.** `defaults.max_cost_usd` (or `--max-cost`)
-   caps the whole run, and `bench run` enforces it: it refuses to start
-   when the projection exceeds the budget (exit 3), and once finished
-   plus live cost passes the ceiling it stops dispatching and stops the
-   running attempts. Exit 3 is the one moment to ask the user: narrow
-   the matrix or raise the budget. Report the actual cost afterwards.
+1. **Keep the run within budget.** `defaults.max_cost_usd` (or
+   `--max-cost`) caps incremental trial spend (`paid_usd`). Judge charges
+   and fixed subscription fees are separate. Exit 3 means the projection
+   exceeds the cap or a paid estimate is missing. For missing prices,
+   check the profile and concrete model in `pricing`. For an overrun,
+   offer a smaller scope. Raising the cap needs explicit approval.
+   The supervisor counts finished and live spend and stops dispatch and
+   running attempts on overrun.
    On a first run the projection is an estimate from a fixed token
    prior, deliberately cautious (a small repo can cost many times
    less). When the refusal says so, offer the path it names before
    asking for a bigger budget: the same command with `--trials 1`,
    then again with the target `--trials` — the top-up is then projected
-   from the real cost of the first attempts.
+   from the recorded spend of the first attempts.
 2. **Preserved attempts are sacred.** Never delete anything under
    `attempts/`. Top-up is the default: existing trials count toward
    `--trials`. `--force` needs a stated reason.
@@ -59,7 +59,10 @@ preflight → scope + cost → bench run (background; status on demand) → hand
 
 ### 1. Preflight
 
-- `bench doctor` and `bench validate`. Red → the bench-status skill.
+- Run `bench doctor` and `bench validate`. Route readiness issues to
+  bench-status. A subscription blocker in doctor still permits a
+  requested dry run. For projection only, go to step 2 and stop after
+  reporting the plan. A projection never replaces proof on the pin.
 - **New tasks** (`ready` in `bench backlog`, no attempts yet):
   `bench validate --assert --tasks <new tasks>`. One container pass, no
   model: repo guards must be green on the pin, `tests/<task>-pr` red.
@@ -70,22 +73,28 @@ preflight → scope + cost → bench run (background; status on demand) → hand
 
 ### 2. Scope and cost
 
-Models: `defaults.models` unless the user names others (a model id's
-prefix is its harness, so `claude-code:X` and `X` are separate
-contestants). Tasks: all of `tasks/` unless narrowed. Trials:
-`defaults.trials`. A new model is just `--models <new>`: the same
-tasks, only its cells get filled.
+Use `defaults.models` unless the user selects other IDs. Pass names
+unchanged to `--models`. Resolve each through `model_profiles` for display
+and show the concrete model, CLI and `auth`. Direct IDs use API keys.
+Use the same profile ID for top-ups and a fresh name for a change of
+model or auth. Keep `judge.model` a separate concrete API ID.
 
-`bench status` shows what's preserved, running and missing, and each
-cell's cost so far. Projection = missing attempts × median cost per
-attempt in that cell. A cell with no history uses the same model's
-median on other tasks, and you mark that number as an estimate. Over
-budget, stop and ask (rule 1).
+Use all tasks and `defaults.trials` unless narrowed. Read `bench status`
+for preserved, running and missing trials. Use the runner's projection
+for missing trials. It draws on paid history and token prices. Label
+estimates. For example, with the README profiles, a mixed simulation is:
 
-To see the runner's own projection without starting anything, add
-`--dry-run` to the `bench run` command you are about to use: it prints
-the plan and the projection, starts no supervisor and spends nothing
-(exit 0 = fits the budget, exit 3 = it would be refused).
+```
+bench run --dry-run --models sonnet-api,sonnet-sub,codex-sub
+```
+
+A dry run starts no supervisor and spends nothing. With a cap, exit 0
+means the projection fits the configured budget. Pending `auth: subscription`
+trials assume full coverage in this simulation and block the **entire**
+live plan. Report the limitation. Never switch to a key, drop profiles
+or copy operator login state to make it run. When the user selects an
+API-only subset, project that exact selection before dispatch. Preserve
+the preflight and new-task proof above for every live run.
 
 ### 3. Run — `bench run`, never block the turn
 
@@ -150,7 +159,10 @@ re-evaluation; a prompt fix needs new attempts).
 ### 5. Hand over
 
 - `bench status`: per task × model, passes `k/n` and cost.
-- Actual spend vs budget.
+- Report run spend against budget from `bench run status --json`.
+  Distinguish settled `spent_usd` and current `live_usd`. Label estimated
+  charges and surface unknowns. Keep API-equivalent `cost_usd`, session
+  `duration_s` and judge charges separate.
 - Attempts skipped for infra reasons or stopped (cancel / budget), with
   the reason.
 - Tasks kept out by the preflight, with the pasted output.

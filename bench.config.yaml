@@ -43,9 +43,11 @@ judge:
 # Subskrypcje są dostępne tylko w bench run --dry-run (założenie pełnego pokrycia).
 # model_profiles:
 #   sonnet-api: { model: "claude-code:claude-sonnet-5", auth: api_key }
-#   sonnet-max: { model: "claude-code:claude-sonnet-5", auth: subscription }
-#   codex-plus: { model: "codex:gpt-5.1-codex", auth: subscription }
-# Przykład w defaults — models: [sonnet-api, sonnet-max, codex-plus, "codex:gpt-5.1-codex"]
+#   sonnet-sub: { model: "claude-code:claude-sonnet-5", auth: subscription }
+#   codex-sub: { model: "codex:gpt-5.1-codex", auth: subscription }
+# W defaults zostaw modele do wykonania, np. models: [sonnet-api, "codex:gpt-5.1-codex"]
+# Symulacja mieszana — bench run --dry-run --models sonnet-api,sonnet-sub,codex-sub
+# Oczekująca próba subscription blokuje start całego biegu. Nie ma przełączenia na API.
 
 # Defaults biegu macierzy — nadpisywalne flagami `bench attempt`.
 defaults:
@@ -68,12 +70,10 @@ defaults:
     - openrouter/deepseek/deepseek-v4.1-flash
   # Timeout próby (sekundy), gdy task.yaml nie nadpisze.
   timeout_s: 1800
-  # Sufit kosztu prób CAŁEGO biegu macierzy (USD). `bench attempt` robi
-  # projekcję kosztu z historii results/ PRZED startem i przerywa
-  # zlecanie prób po przekroczeniu sumy kosztów (biegnące kończą się,
-  # wykonane są zachowane do oceny). Zgoda człowieka jest potrzebna przy
-  # podnoszeniu budżetu, nie przy każdym uruchomieniu; koszt faktyczny
-  # jest w metrics.json prób i w raporcie.
+  # Limit dodatkowych wydatków na próby w całym biegu (paid_usd).
+  # bench run uwzględnia próby zakończone i puls prób w toku. Wycena API
+  # może być szacunkiem. Sędzia i stały abonament są rozliczani osobno.
+  # Podniesienie budżetu wymaga zgody użytkownika.
   max_cost_usd: 10
   # Równoczesne próby w jednym `bench attempt` (pool kontenerów). Próba
   # spędza większość czasu na czekaniu na API modelu, więc równoległość
