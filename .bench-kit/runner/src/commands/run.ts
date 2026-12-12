@@ -1,3 +1,6 @@
+import { archiveInterruption, priorInterruptions, quotaWait, Interruption } from "../lib/quota.ts";
+import { paid, comparable } from "../lib/billing.ts";
+import { resolveModel, checkIdentity, subscriptionBlock } from "../lib/harness.ts";
 /**
  * bench run — bieg macierzy pod nadzorem: kolejka na dysku, supervisor
  * w tle, jeden proces-dziecko na próbę, ocena każdej próby zaraz po niej.
@@ -197,26 +200,42 @@ async function start(root: string, opts: StartOptions): Promise<number> {
     return 0;
   }
   // Bramka budżetu PRZED wydaniem pieniędzy: podniesienie budżetu to decyzja człowieka.
+  if (plan.budget_usd !== null && plan.projection_unknown > 0) {
+    rmSync(dir, { recursive: true, force: true });
+    console.error("error: koszt płatnych prób nieznany — uzupełnij pricing");
+    return 3;
+  }
   if (plan.budget_usd !== null && plan.projected_usd > plan.budget_usd) {
     rmSync(dir, { recursive: true, force: true });
     console.error(budgetRefusal(plan));
     return 3;
   }
+  for (const job of plan.jobs) checkIdentity(resolveModel(job.model, config), job);
+  const planningOnly = plan.jobs.some(j => subscriptionBlock(resolveModel(j.model, config)) !== null);
   if (opts.dryRun) {
     rmSync(dir, { recursive: true, force: true });
     console.log(
       `bench run --dry-run: ${plan.jobs.length} prób(y), projekcja ~$${plan.projected_usd.toFixed(2)}` +
         (plan.budget_usd !== null ? ` / budżet $${plan.budget_usd} — mieści się w budżecie` : " (bez budżetu)") +
-        "; nic nie uruchomiono (to samo polecenie bez --dry-run startuje bieg)",
+        (planningOnly ? "; symulacja pełnego pokrycia, uruchomienie subskrypcji zablokowane" : "; nic nie uruchomiono (to samo polecenie bez --dry-run startuje bieg)"),
     );
     return 0;
   }
 
   const now = new Date().toISOString();
+  if (planningOnly) {
+    rmSync(dir, { recursive: true, force: true });
+    throw new Error("subscription: tylko --dry-run. Wybierz profile api_key przez --models.");
+  }
   const jobs: Job[] = dispatchOrder(plan.jobs).map((j) => ({
     id: jobId(j.task, j.model, j.trial),
     task: j.task,
     model: j.model,
+    identity: j.identity,
+    billing: j.identity.auth === "subscription" ? "subscription" : "api",
+    ...(j.identity.auth === "subscription" ? {
+      account: resolveModel(j.model, config).harness as "codex" | "claude-code", account_limit: 1,
+    } : {}),
     trial: j.trial,
     dir: relative(root, join(root, "attempts", j.task, sanitize(j.model), `trial-${j.trial}`)),
     timeout_s: j.timeout_s,
@@ -333,6 +352,13 @@ async function supervise(root: string, id: string): Promise<number> {
   const loaded = readRun(root, id);
   if (!loaded) throw new Error(`bieg ${id} nie istnieje (attempts/.runs/${id}/run.json)`);
   const run: RunState = loaded;
+  for (const job of run.jobs) {
+    if (TERMINAL_PHASES.includes(job.phase)) continue;
+    const spec = resolveModel(job.model, config);
+    checkIdentity(spec, job);
+    const block = subscriptionBlock(spec);
+    if (block) throw new Error(block);
+  }
   // cancel() zmienia status z domknięć (sygnał, control.json) — czytamy go
   // przez getter, bo TS zawęża run.status w pętli i nie widzi tej zmiany.
   const status = (): RunStatus => run.status;
@@ -381,8 +407,20 @@ async function supervise(root: string, id: string): Promise<number> {
   const attemptFinished = (job: Job) => {
     const attempt = readJson(join(abs(job), "attempt.json"));
     if (!attempt) return false;
+    if (job.account && attempt.quota) {
+      const receipt = Interruption.parse(attempt.quota);
+      if (receipt.account !== job.account) throw new Error("quota: account mismatch");
+      archiveInterruption(abs(job), receipt);
+      job.interruptions = priorInterruptions(abs(job));
+      job.live = null;
+      job.heartbeat_age_s = null;
+      setPhase(job, run.stop_reason || run.status === "cancelling" ? "cancelled" : "queued", receipt.reason);
+      return true;
+    }
     const metrics = readJson(join(abs(job), "metrics.json"));
-    job.cost_usd = typeof metrics?.cost_usd === "number" ? metrics.cost_usd : null;
+    job.cost_usd = comparable(metrics);
+    job.paid_usd = paid({ ...metrics, billing: attempt.billing ?? metrics?.billing });
+    job.duration_s = typeof metrics?.duration_s === "number" ? metrics.duration_s : null;
     job.live = null;
     job.heartbeat_age_s = null;
     const stopped = attempt.stopped as { reason?: string } | null | undefined;
@@ -413,12 +451,17 @@ async function supervise(root: string, id: string): Promise<number> {
   // Odtworzenie stanu z dysku — wznowienie po martwym supervisorze albo pierwszy start.
   for (const job of run.jobs) {
     if (TERMINAL_PHASES.includes(job.phase)) continue;
+    if (job.account) job.interruptions = priorInterruptions(abs(job));
     if (job.phase === "evaluating") {
       job.phase = "eval-queued";
       continue;
     }
     if (job.phase === "eval-queued") continue;
     if (attemptFinished(job)) continue;
+    if (job.phase === "queued" && run.stop_reason) {
+      setPhase(job, "cancelled", run.stop_reason);
+      continue;
+    }
     const marker = readJson(join(abs(job), "running.json"));
     if (marker && runningMarkerState(marker) === "running") setPhase(job, "running", "obserwowana (proces bench attempt sprzed wznowienia)");
     else if (job.phase !== "queued") setPhase(job, "queued", "ponownie w kolejce (wznowienie)");
@@ -479,7 +522,10 @@ async function supervise(root: string, id: string): Promise<number> {
         : ["evaluate", "--root", root, "--attempt", job.dir];
     if (run.options.engine) args.push("--engine", run.options.engine);
     const log = openSync(jobLog(root, id, job.id, kind), "a");
-    const child = spawn(process.execPath, selfArgs(args), { stdio: ["ignore", log, log], env: process.env });
+    const env = kind === "attempt"
+      ? { ...process.env, BENCH_EXPECTED_MODEL: JSON.stringify({ model: job.model, identity: job.identity }) }
+      : process.env;
+    const child = spawn(process.execPath, selfArgs(args), { stdio: ["ignore", log, log], env });
     closeSync(log);
     const live: Live = { child, kind, exit: undefined };
     child.on("exit", (code) => (live.exit = code));
@@ -561,7 +607,7 @@ async function supervise(root: string, id: string): Promise<number> {
     if (budget.over && !budgetHit) {
       budgetHit = true;
       run.stop_reason ??= "budżet";
-      say(`budżet: $${(budget.spent + budget.live).toFixed(2)} > $${run.options.budget_usd} — koniec zlecania, próby w toku dostają stop`);
+      say(budget.unknown ? "budżet: koszt nieznany — zatrzymuję bieg" : `budżet: $${(budget.spent + budget.live).toFixed(2)} > $${run.options.budget_usd} — koniec zlecania, próby w toku dostają stop`);
       event({ event: "budget", spent_usd: budget.spent, live_usd: budget.live });
       for (const job of run.jobs) {
         if (job.phase === "queued") setPhase(job, "cancelled", "budżet biegu wyczerpany");
@@ -575,6 +621,11 @@ async function supervise(root: string, id: string): Promise<number> {
       const ownActive = () => run.jobs.filter((j) => ACTIVE_PHASES.includes(j.phase)).length;
       for (const job of run.jobs) {
         if (job.phase !== "queued") continue;
+        const wait = quotaWait(job, run.jobs);
+        if (wait) {
+          setPhase(job, "queued", wait);
+          continue;
+        }
         if (active() >= run.options.parallel) break;
         const dir = abs(job);
         if (existsSync(join(dir, "attempt.json"))) {
@@ -669,7 +720,7 @@ export function renderRun(run: RunState, liveness: "alive" | "dead" | "finished"
       `; równolegle ${run.options.parallel} prób / ${run.options.eval_parallel} ocen`,
   );
   const rows = run.jobs.map((job) => ({
-    job: `${job.task} × ${job.model} × ${job.trial}`,
+    job: `${job.task} × ${job.model}${job.identity && job.identity.model !== job.model ? " (" + job.identity.model + ", " + job.identity.auth + ")" : ""} × ${job.trial}`,
     phase: job.phase,
     time:
       job.phase === "running" || job.phase === "starting"
@@ -684,9 +735,10 @@ export function renderRun(run: RunState, liveness: "alive" | "dead" | "finished"
         : job.live?.cost_usd !== null && job.live?.cost_usd !== undefined
           ? `~$${job.live.cost_usd.toFixed(2)}`
           : "",
+    paid: (job.paid_usd === undefined ? paid(job.live) : job.paid_usd)?.toFixed(2) ?? "—",
     detail: jobDetail(job),
   }));
-  const headers = { job: "zadanie × model × próba", phase: "faza", time: "czas", events: "zdarz.", cost: "koszt", detail: "czynność / powód" };
+  const headers = { job: "zadanie × model × próba", phase: "faza", time: "czas", events: "zdarz.", cost: "koszt", paid: "płatne USD", detail: "czynność / powód" };
   const keys = Object.keys(headers) as (keyof typeof headers)[];
   const width = Object.fromEntries(keys.map((k) => [k, Math.max(headers[k].length, ...rows.map((r) => r[k].length))])) as Record<keyof typeof headers, number>;
   const line = (r: Record<keyof typeof headers, string>) => keys.map((k) => (k === "detail" ? r[k] : r[k].padEnd(width[k]))).join("  ").trimEnd();
@@ -765,6 +817,10 @@ async function manageCommand(sub: "status" | "list" | "pause" | "resume" | "canc
       return 0;
     }
     if (sub === "resume" && liveness === "dead") {
+      const config = loadConfig(root);
+      for (const job of run.jobs) {
+        if (!TERMINAL_PHASES.includes(job.phase)) checkIdentity(resolveModel(job.model, config), job);
+      }
       launchSupervisor(root, runId);
       console.log(`bench run ${runId}: nowy supervisor odtwarza stan z dysku — bench run status ${runId}`);
       return 0;

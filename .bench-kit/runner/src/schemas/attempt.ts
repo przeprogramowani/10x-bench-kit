@@ -1,3 +1,5 @@
+import { Interruption } from "../lib/quota.ts";
+import { Identity, Billing } from "../lib/billing.ts";
 import { z } from "zod";
 
 /**
@@ -30,6 +32,11 @@ export const AttemptSchema = z.object({
   task: z.string().min(1),
   /** Identyfikator modelu z prefiksem harnessu (lib/harness.ts); bez prefiksu = OpenCode. */
   model: z.string().min(1),
+  identity: Identity.optional(),
+  quota: Interruption.optional(),
+  billing: Billing.optional(),
+  paid_usd: z.number().nonnegative().nullable().optional(),
+  paid_source: z.enum(["estimate", "covered", "metered"]).nullable().optional(),
   /**
    * Harness próby: CLI, jego pinowana wersja i routing dostawcy. Brak
    * pola = próba sprzed wprowadzenia harnessów (OpenCode).

@@ -86,12 +86,20 @@ the next command.
 
 ### 1. Machine and keys — `bench doctor`
 
-Run `bench doctor`. A MISSING container engine, runner dependencies or
-API key blocks measuring; list each with its fix. Keys follow from the
-config: the providers of `defaults.models` and `judge.model` (one
-aggregator such as OpenRouter = one key), plus `BASE_REPO_TOKEN` for a
-private base repo reached over https. Remind about provider credit — an
-empty balance fails the first paid call in a way no check catches.
+Run `bench doctor`. List each missing prerequisite with its fix. Resolve
+profile names in `defaults.models` through `model_profiles` before naming
+the provider key. Check the API judge separately, plus `BASE_REPO_TOKEN`
+for a private base repo reached over HTTPS. Key presence cannot prove a
+positive balance.
+
+A default `auth: subscription` profile makes doctor report a blocker
+even if validation accepts the configuration. Explain that native Claude
+Code and Codex subscriptions currently support planning only. A successful
+`bench run --dry-run` assumes full coverage and proves neither account
+access nor protection against overages. Never request an OAuth token,
+copy a login or silently replace a subscription with an API key. For
+live defaults, suggest keeping subscription profiles available by name
+and selecting only the intended API routes in `defaults.models`.
 
 If doctor shows the base image as not built yet (`obraz bazowy` WARN),
 **start the build in the background now** — a one-time 1–4 min wait
@@ -136,20 +144,24 @@ Show the current `defaults.models`, `judge.model`,
 ask whether they answer the user's question. Keep the defaults unless
 the user says otherwise. Guidance when they do:
 
-- **Models under test**: the id's prefix picks the harness that runs
-  the trial — none = OpenCode (`openrouter/<provider>/<model>`),
-  `claude-code:<model>`, `codex:<model>`; insert `openrouter/` after
-  the prefix to route through OpenRouter. *Which model?* → keep the
-  harness fixed; *which tool?* → keep the model fixed. Mixing both
-  axes makes neither readable. Ids are checked against the OpenRouter
-  catalog by `bench validate`; a model without a price needs
-  `pricing["<id>"]`.
-- **Judge**: strong, stable, a different provider family than every
-  model under test (validate warns otherwise). Changing the judge, the
-  pass threshold or a rubric version closes a
-  comparability era — cheap to redo (re-evaluate preserved attempts),
-  but do it before results pile up.
-- **Budget** (`defaults.max_cost_usd`) caps a whole matrix run; raising
+- **Models under test** — show each selected ID, resolved model, CLI,
+  provider route and `auth`. Direct IDs use `api_key`. A named profile
+  has exactly `model` and `auth`. The concrete ID selects OpenCode by
+  default, Claude Code with `claude-code:` or Codex with `codex:`.
+  `openrouter/` selects OpenRouter. Only native Claude Code and Codex
+  accept `subscription`. No subscription tier is needed. A new model or
+  auth choice needs a fresh profile name. Keep the CLI fixed to compare
+  models, and the model fixed to compare CLIs.
+- **Pricing** — `pricing` looks up the profile name first, then the
+  concrete ID, then the catalog. Only OpenRouter routes are checked
+  against that catalog during validation.
+- **Judge** — keep `judge.model` a concrete API ID. Check it against
+  the underlying model across profiles and CLIs. An identical model is
+  an error. A shared provider family produces a warning. Changing the
+  judge, pass threshold or rubric version closes a comparison era.
+  Re-evaluate the preserved attempts under the new rules.
+- **Budget** (`defaults.max_cost_usd`) caps incremental trial spend
+  (`paid_usd`) across the matrix. Judge charges are separate. Raising
   it needs the user's consent. `resources.memory_mb` is an era stamp —
   raise it now, not after results exist.
 
@@ -188,8 +200,8 @@ status` (no extra checks):
 
 - **What we test** — base repos (name → url); tasks built, with their
   classes; backlog orders still pending.
-- **On which models** — each `defaults.models` id with its harness
-  (OpenCode / Claude Code / Codex) and route (direct / OpenRouter).
+- **On which models** — each selected ID with its concrete model,
+  CLI, provider route and `auth`.
 - **How we judge** — `judge.model`,
   `defaults.pass_threshold` (0.7 when absent).
 - **Run shape** — `defaults.trials`, `defaults.max_cost_usd`,

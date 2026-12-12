@@ -1,3 +1,4 @@
+import type { BenchConfig } from "../schemas/config.ts";
 /**
  * Harness próby — CLI agenta, który wykonuje zadanie w kontenerze.
  *
@@ -28,6 +29,7 @@ export type HarnessName = (typeof HARNESSES)[number];
 export interface HarnessModel {
   /** Identyfikator jak w configu / attempt.json (z prefiksem harnessu). */
   id: string;
+  identity?: { model: string; auth: "api_key" | "subscription"; underlying: string | null };
   harness: HarnessName;
   /** native = własny dostawca harnessu; openrouter = przez OpenRouter. */
   route: "native" | "openrouter";
@@ -102,4 +104,45 @@ export function underlyingModel(id: string): string | null {
 /** Pin wersji CLI harnessu (`.bench-kit/docker/<harness>.version`). */
 export function harnessVersion(root: string, harness: HarnessName): string {
   return readFileSync(join(root, ".bench-kit", "docker", `${harness}.version`), "utf8").trim();
+}
+
+type Profiles = Pick<BenchConfig, "model_profiles">;
+
+export function resolveModel(id: string, config: Profiles) {
+  const profile = Object.hasOwn(config.model_profiles ?? {}, id) ? config.model_profiles?.[id] : undefined;
+  const model = profile?.model ?? id;
+  const auth = profile?.auth ?? "api_key";
+  const spec = parseModelId(model);
+  const identity = { model, auth, underlying: underlyingModel(model) };
+  return { ...spec, id, identity };
+}
+export type ResolvedModel = ReturnType<typeof resolveModel>;
+
+export function checkIdentity(spec: ResolvedModel, saved: { model?: unknown; identity?: unknown }) {
+  const prior = saved.identity as Partial<ResolvedModel["identity"]> | undefined;
+  if (saved.model !== spec.id || (prior?.model ?? saved.model) !== spec.identity.model ||
+      (prior?.auth ?? "api_key") !== spec.identity.auth) {
+    throw new Error(`${spec.id}: zmieniono model lub auth istniejącej próby lub planu. Wybierz nową nazwę profilu.`);
+  }
+}
+
+export function subscriptionBlock(spec: ResolvedModel) {
+  if (spec.identity.auth !== "subscription") return null;
+  return `${spec.id}: ${spec.harness} subscription — tylko --dry-run. Brak potwierdzenia izolacji sesji i blokady dopłat. Użyj osobnego profilu api_key.`;
+}
+
+/** Only names cross the Docker command line. Never forward a second credential. */
+export function trialEnvNames(spec: ResolvedModel, env = process.env) {
+  const blocked = subscriptionBlock(spec);
+  if (blocked) throw new Error(blocked);
+  const keys = requiredKeysFor(spec.identity.model);
+  const key = keys?.reverse().find(k => env[k]?.trim());
+  const names = key ? [key] : [];
+  if (spec.route === "openrouter" && spec.harness !== "opencode" && env.BENCH_OPENROUTER_BASE_URL)
+    names.push("BENCH_OPENROUTER_BASE_URL");
+  if (spec.harness === "opencode" && !keys) {
+    const provider = spec.cliModel.split("/")[0]!.toUpperCase().replace(/-/g, "_");
+    if (/^[A-Z][A-Z0-9_]*$/.test(provider) && env[provider + "_API_KEY"]) names.push(provider + "_API_KEY");
+  }
+  return names;
 }

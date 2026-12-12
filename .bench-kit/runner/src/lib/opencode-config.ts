@@ -107,3 +107,23 @@ export function opencodeConfigContent(decls: OpencodeModelDecl[], operatorConten
   }
   return { content: ours ? JSON.stringify(mergeDeep(declared, operator)) : null, warning: null };
 }
+
+/** Operator provider entries may contain credentials. Scope them before merging. */
+export function trialOperatorConfig(spec: HarnessModel, raw: string | undefined): string | undefined {
+  if (spec.harness !== "opencode" || !raw?.trim()) return undefined;
+  if (spec.identity && spec.identity.model !== spec.id)
+    throw new Error(`${spec.id}: usuń OPENCODE_CONFIG_CONTENT dla zarządzanego profilu`);
+  let config: unknown;
+  try {
+    config = JSON.parse(raw);
+  } catch {
+    throw new Error("OPENCODE_CONFIG_CONTENT: oczekiwano obiektu JSON");
+  }
+  if (!isObject(config)) throw new Error("OPENCODE_CONFIG_CONTENT: oczekiwano obiektu JSON");
+  const provider = spec.cliModel.split("/")[0]!;
+  if (config.provider !== undefined) {
+    if (!isObject(config.provider)) throw new Error("OPENCODE_CONFIG_CONTENT: nieprawidłowe provider");
+    config.provider = Object.hasOwn(config.provider, provider) ? { [provider]: config.provider[provider] } : {};
+  }
+  return JSON.stringify(config);
+}

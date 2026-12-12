@@ -1,3 +1,5 @@
+import { resolveModel } from "../lib/harness.ts";
+import { paidTotal } from "../lib/billing.ts";
 /**
  * bench status — stan macierzy z dysku: zachowane próby (attempts/),
  * próby w toku (running.json), oceny (results/). Tracker benchmarku to
@@ -264,15 +266,18 @@ export async function statusCommand(args: string[]): Promise<number> {
         .join(", ");
       return {
         task: cell.task,
-        model: cell.model,
+        model: config.model_profiles && Object.hasOwn(config.model_profiles, cell.model)
+          ? `${cell.model} (${resolveModel(cell.model, config).identity.model}, ${resolveModel(cell.model, config).identity.auth})`
+          : cell.model,
         preserved: `${done.length}/${cell.target}`,
         evaluated,
         missing: String(missing),
         cost: `$${cost.toFixed(2)}`,
+        paid: paidTotal(done)?.toFixed(2) ?? "?",
         notes,
       };
     });
-    const headers = { task: "zadanie", model: "model", preserved: "zachowane", evaluated: "ocenione", missing: "brakuje", cost: "koszt prób", notes: "uwagi" };
+    const headers = { task: "zadanie", model: "model", preserved: "zachowane", evaluated: "ocenione", missing: "brakuje", cost: "koszt prób", paid: "płatne USD", notes: "uwagi" };
     const keys = Object.keys(headers) as (keyof typeof headers)[];
     const width = Object.fromEntries(keys.map((k) => [k, Math.max(headers[k].length, ...rows.map((r) => r[k].length))])) as Record<keyof typeof headers, number>;
     const line = (r: Record<keyof typeof headers, string>) => keys.map((k) => r[k].padEnd(width[k])).join("  ").trimEnd();

@@ -1,3 +1,4 @@
+import { paidTotal } from "../lib/billing.ts";
 /**
  * bench report — agreguje result.json prób runu do danych leaderboardu.
  *
@@ -124,6 +125,7 @@ export async function reportCommand(args: string[]): Promise<number> {
       cost_scope: "trials",
       // Koszt nieznany (cost_source null) nie jest zerem — poza sumą i medianą,
       // policzony osobno.
+      total_paid_usd: paidTotal(results),
       total_cost_usd: results.filter((r) => r.cost_source !== null).reduce((acc, r) => acc + r.cost_usd, 0),
       unknown_cost_trials: results.filter((r) => r.cost_source === null).length,
       // Koszt sędziego jako osobna pozycja — nie dokleja się do kosztu
@@ -142,6 +144,9 @@ export async function reportCommand(args: string[]): Promise<number> {
             const k = Math.min(n, config.defaults.trials);
             return {
               model,
+              identity: cellResults[0]?.identity,
+              billing: cellResults[0]?.billing ?? "api",
+              paid_usd: paidTotal(cellResults),
               task,
               trials: n,
               median_total: median(cellResults.map((r) => r.total)),
@@ -166,11 +171,11 @@ export async function reportCommand(args: string[]): Promise<number> {
 
     const judgeCostNote =
       report.total_judge_cost_usd !== null ? ` + sędzia $${report.total_judge_cost_usd.toFixed(4)}` : "";
-    console.log(`bench report: ${results.length} prób, ${eras.size} era(y), koszt prób $${report.total_cost_usd.toFixed(4)}${judgeCostNote}`);
+    console.log(`bench report: ${results.length} prób, ${eras.size} era(y), koszt prób $${report.total_cost_usd.toFixed(4)}${judgeCostNote}, płatne próby USD ${report.total_paid_usd?.toFixed(4) ?? "?"}`);
     for (const era of report.eras) {
       for (const row of era.rows) {
         console.log(
-          `  ${row.task} × ${row.model}: mediana ${row.median_total.toFixed(3)}, ` +
+          `  ${row.task} × ${row.model} (${row.identity?.model ?? row.model}, ${row.billing}): mediana ${row.median_total.toFixed(3)}, ` +
             `pass@1 ${row.pass_at_1.toFixed(2)}, $${row.median_cost_usd.toFixed(4)}, ${row.median_duration_s}s ` +
             `(${row.passed}/${row.trials} zaliczonych)`,
         );

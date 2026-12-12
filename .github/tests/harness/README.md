@@ -40,3 +40,16 @@ bench attempt --task <t> --model codex:openrouter/openai/gpt-5.1-codex --trials 
 Trasa natywna (`claude-code:<model>`) przez mock: `ANTHROPIC_BASE_URL`
 w środowisku samego CLI (poza `trial.sh`). Nie jest to jeszcze krok CI —
 patrz `docs/HANDOFF.md`.
+
+## Billing probes
+
+Run `bash .github/tests/harness/billing.sh` with the pinned base image
+already built. Every case gets a fresh container with networking disabled.
+The mock listens on loopback. The script checks Claude API key, Claude
+fake OAuth and Codex API key success and timeout, plus Claude 401 and 429
+responses. It checks request authentication type and scans the output
+directory for the fixture credentials. It never uses the host login.
+
+OAuth header selection alone cannot establish subscription entitlement or
+exclude overages. The Codex probe exercises API auth only. Neither provider
+is cleared for live subscription dispatch by these checks.
