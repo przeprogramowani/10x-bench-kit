@@ -18,6 +18,8 @@ description: >-
 
 # bench-analysis — the one-peek answer
 
+Identify profiles by ID, concrete model, CLI and billing route. Rank using comparable `cost_usd` and session duration. Show `total_paid_usd` separately as estimated incremental spend, excluding judge charges and fixed subscription fees. Preserve unknown costs as unknown.
+
 The third of the benchmark's three concepts:
 
 1. **create task**: what we measure (bench-create-task);

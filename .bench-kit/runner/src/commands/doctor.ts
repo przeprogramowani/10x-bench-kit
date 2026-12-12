@@ -27,7 +27,7 @@ import { findInstanceRoot, loadConfig } from "../lib/instance.ts";
 import type { BenchConfig } from "../schemas/config.ts";
 import { baseImageTag, engineMemoryBytes, ensureBaseImage, sh } from "../lib/containers.ts";
 import { gitAuthArgs } from "../lib/git-auth.ts";
-import { requiredKeysFor } from "../lib/harness.ts";
+import { requiredKeysFor, resolveModel, subscriptionBlock } from "../lib/harness.ts";
 
 interface Options {
   root: string;
@@ -237,12 +237,19 @@ export async function doctorCommand(args: string[]): Promise<number> {
   if (config) {
     // Alternatywy (np. OPENAI_API_KEY | CODEX_API_KEY): wystarczy którakolwiek.
     const needed = new Map<string, string[]>();
-    for (const keys of [config.judge.model, ...config.defaults.models].map(requiredKeysFor)) {
+    for (const id of [config.judge.model, ...config.defaults.models]) {
+      const spec = resolveModel(id, config);
+      const block = subscriptionBlock(spec);
+      if (block) {
+        checks.push({ name: id, status: "BRAK", detail: block, fix: "bench run --dry-run" });
+        continue;
+      }
+      const keys = requiredKeysFor(spec.identity.model);
       if (keys) needed.set(keys.join(" | "), keys);
     }
     for (const [label, keys] of [...needed].sort(([a], [b]) => a.localeCompare(b))) {
       checks.push(
-        keys.some((k) => presentKeys.includes(k))
+        keys.some((k) => !!process.env[k])
           ? { name: `klucz ${label}`, status: "OK", detail: "obecny w env" }
           : {
               name: `klucz ${label}`,

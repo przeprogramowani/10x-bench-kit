@@ -1,3 +1,5 @@
+import { Auth } from "../lib/billing.ts";
+import { parseModelId, unknownHarnessPrefix } from "../lib/harness.ts";
 import { z } from "zod";
 
 /**
@@ -44,6 +46,10 @@ export const BenchConfigSchema = z.object({
   base_repos: z.array(BaseRepo).min(1),
   /** Konfiguracja LLM-as-judge. */
   judge: JudgeConfig,
+  model_profiles: z.record(z.string().regex(/^[a-z][a-z0-9_-]*$/), z.strictObject({
+    model: z.string().min(1),
+    auth: Auth,
+  })).optional(),
   /** Defaults biegu macierzy — nadpisywalne flagami `bench attempt`. */
   defaults: z.object({
     /** Liczba prób na (model × zadanie). */
@@ -65,7 +71,7 @@ export const BenchConfigSchema = z.object({
      * koszt prób w toku z pulsu; przekroczenie kończy zlecanie
      * i zatrzymuje próby w toku (zachowane z `stopped`, bez oceny).
      * `bench attempt` uruchomiony wprost przerywa tylko zlecanie po
-     * przekroczeniu sumy cost_usd z metrics.json. Zgoda człowieka jest
+     * przekroczeniu sumy paid_usd z metrics.json. Zgoda człowieka jest
      * potrzebna przy podnoszeniu budżetu, nie przy każdym uruchomieniu.
      * Brak pola = bez limitu.
      */
@@ -139,6 +145,23 @@ export const BenchConfigSchema = z.object({
       pids_limit: z.number().int().positive().optional(),
     })
     .default({}),
+}).superRefine(({ model_profiles, judge, defaults }, ctx) => {
+  if (!model_profiles) return;
+  for (const [index, id] of defaults.models.entries()) {
+    if (!/[:/]/.test(id) && !Object.hasOwn(model_profiles, id))
+      ctx.addIssue({ code: "custom", path: ["defaults", "models", index], message: "Unknown model profile" });
+  }
+  for (const [id, { model, auth }] of Object.entries(model_profiles)) {
+    const invalid = (message: string) => ctx.addIssue({ code: "custom", path: ["model_profiles", id], message });
+    if (judge.model === id) invalid("judge.model requires an API model ID");
+    if (unknownHarnessPrefix(model) || !/^(?:(?:codex|claude-code):(?:openrouter\/[^/\s]+\/)?[^/:\s]+|(?:opencode:)?[^/:\s]+\/[^\s]+)$/.test(model)) {
+      invalid("Expected a concrete harness:model or provider/model ID");
+      continue;
+    }
+    const spec = parseModelId(model);
+    if (auth === "subscription" && (spec.harness === "opencode" || spec.route !== "native"))
+      invalid("subscription requires native claude-code or codex");
+  }
 });
 
 export type BenchConfig = z.infer<typeof BenchConfigSchema>;

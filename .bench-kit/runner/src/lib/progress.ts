@@ -1,3 +1,4 @@
+import { billingFields, type BillingType } from "./billing.ts";
 /**
  * Próba i ocena W TOKU widziane z hosta — pliki przejściowe w katalogu
  * próby (ATTEMPT_FORMAT.md, "Próba w toku"), wspólne dla `bench attempt`,
@@ -54,6 +55,9 @@ export interface Progress {
   tokens: Tokens | null;
   /** Koszt w trakcie wg polityki harnessu; null = nieznany (brak tokenów albo ceny). */
   cost_usd: number | null;
+  paid_usd?: number | null;
+  paid_source?: "estimate" | "covered" | "metered" | null;
+  billing?: BillingType;
   cost_source: string | null;
 }
 
@@ -97,6 +101,7 @@ export function refreshProgress(trialDir: string, spec: HarnessModel, price: Res
   const metrics: Record<string, unknown> = { cost_usd: beat.cost_usd ?? null, cost_source: beat.cost_source ?? null, tokens: beat.tokens ?? null };
   if (metrics.tokens && costPolicy(spec) !== "harness") finalizeCost(metrics, spec, price);
   const progress: Progress = {
+    ...billingFields(metrics, spec.identity?.auth ?? "api_key"),
     at: typeof beat.at === "string" ? beat.at : new Date().toISOString(),
     elapsed_s: typeof beat.elapsed_s === "number" ? beat.elapsed_s : null,
     events: typeof beat.events === "number" ? beat.events : null,

@@ -1,3 +1,4 @@
+import { Identity, Billing } from "../lib/billing.ts";
 import { z } from "zod";
 import { EraStamps } from "./result.ts";
 
@@ -10,6 +11,9 @@ import { EraStamps } from "./result.ts";
 
 export const ReportRowSchema = z.object({
   model: z.string().min(1),
+  identity: Identity.optional(),
+  billing: Billing.optional(),
+  paid_usd: z.number().nonnegative().nullable().optional(),
   task: z.string().min(1),
   trials: z.number().int().positive(),
   median_total: z.number().min(0).max(1),
@@ -36,6 +40,7 @@ export const ReportSchema = z.object({
   run_dir: z.string(),
   pass_threshold: z.number().min(0).max(1),
   cost_scope: z.string(),
+  total_paid_usd: z.number().nonnegative().nullable().optional(),
   total_cost_usd: z.number().min(0),
   /** Próby runu z kosztem nieznanym — poza total_cost_usd. */
   unknown_cost_trials: z.number().int().min(0).optional(),

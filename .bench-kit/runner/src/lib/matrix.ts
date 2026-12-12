@@ -1,3 +1,4 @@
+import { comparable, paid, type BillingType } from "./billing.ts";
 /**
  * Stan macierzy z dysku — wspólny odczyt dla `bench status` i
  * `bench backlog`. Nic tu nie jest deklaracją: komórka (zadanie × model)
@@ -18,6 +19,8 @@ export interface TrialState {
   trial: number;
   state: "done" | "running" | "stale" | "infra";
   cost_usd: number | null;
+  paid_usd?: number | null;
+  billing?: BillingType;
   started_at: string | null;
   /** fresh = ocena w bieżącej erze oceny; old = ocena z innej ery (stale_reasons). */
   evaluated: "fresh" | "old" | null;
@@ -221,6 +224,7 @@ export function cellStatus(root: string, task: string, model: string, target: nu
       const trial = Number(match[1]);
       const dir = join(cellDir, name);
       const attempt = readJson(join(dir, "attempt.json"));
+      if (attempt?.quota) continue;
       if (attempt) {
         const metrics = readJson(join(dir, "metrics.json"));
         const result = readJson(join(resultsCell, name, "result.json"));
@@ -230,7 +234,9 @@ export function cellStatus(root: string, task: string, model: string, target: nu
         trials.push({
           trial,
           state: attempt.infra_failure === true ? "infra" : "done",
-          cost_usd: typeof metrics?.cost_usd === "number" ? metrics.cost_usd : null,
+          cost_usd: comparable(metrics),
+          billing: attempt.billing === "subscription" ? "subscription" : "api",
+          paid_usd: paid({ ...metrics, billing: attempt.billing }),
           started_at: typeof attempt.started_at === "string" ? attempt.started_at : null,
           evaluated: result ? (reasons.length === 0 ? "fresh" : "old") : null,
           stale_reasons: reasons,

@@ -39,6 +39,14 @@ judge:
   # jest w formacie, nie w budżecie.
   max_tokens: 8192
 
+# Opcjonalne profile. W defaults.models i --models mieszaj nazwy z pełnymi ID.
+# Subskrypcje są dostępne tylko w bench run --dry-run (założenie pełnego pokrycia).
+# model_profiles:
+#   sonnet-api: { model: "claude-code:claude-sonnet-5", auth: api_key }
+#   sonnet-max: { model: "claude-code:claude-sonnet-5", auth: subscription }
+#   codex-plus: { model: "codex:gpt-5.1-codex", auth: subscription }
+# Przykład w defaults — models: [sonnet-api, sonnet-max, codex-plus, "codex:gpt-5.1-codex"]
+
 # Defaults biegu macierzy — nadpisywalne flagami `bench attempt`.
 defaults:
   # Liczba prób na (model × zadanie); agregacja liczy medianę i pass@k.

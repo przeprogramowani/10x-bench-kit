@@ -32,10 +32,44 @@ OpenRouter), the runner prices the trial's tokens. Prices come from the
 `pricing` map in `bench.config.yaml` or from OpenRouter's public model
 catalog, and the source is recorded with the cost. A model that cannot
 be priced is refused before any money is spent. OpenCode computes its
-own cost, so the runner declares every OpenCode model of the run to it,
-with the same prices, through `OPENCODE_CONFIG_CONTENT` in the trial
-container. You do not set that variable yourself; if you do, your keys
-win and the runner only adds what is missing.
+own cost. The runner declares the selected model and its price in the
+trial container. Existing direct OpenCode IDs can still use operator
+overrides through `OPENCODE_CONFIG_CONTENT`. Named OpenCode profiles
+reject this override to keep routing explicit.
+
+### Choose authentication per model
+
+Use a short name wherever you would use a model ID. Names and direct IDs
+can share the same list. Each name gets its own trial history.
+
+```yaml
+model_profiles:
+  sonnet-api: { model: "claude-code:claude-sonnet-5", auth: api_key }
+  sonnet-max: { model: "claude-code:claude-sonnet-5", auth: subscription }
+  codex-plus: { model: "codex:gpt-5.1-codex", auth: subscription }
+
+defaults:
+  models: [sonnet-api, sonnet-max, codex-plus, "codex:gpt-5.1-codex"]
+```
+
+**Subscription profiles are for planning only.** `bench run --dry-run`
+assumes full coverage and shows the equivalent API price separately.
+Live commands refuse a plan containing pending subscription trials before
+dispatch. Use `--models sonnet-api,codex:gpt-5.1-codex` to run the API
+subset. Claude Max and Codex Plus/Pro each need a verified isolated
+login and proof that paid overages are disabled before activation.
+The judge continues to use its own API configuration.
+
+Keep credentials in the host environment. Each trial receives the selected
+provider key. Codex prefers `CODEX_API_KEY` over `OPENAI_API_KEY`. For a
+custom OpenCode provider such as `acme/model`, use `ACME_API_KEY`.
+Use a fresh profile name when changing the model or authentication.
+Pricing entries can use either the profile name or the concrete model ID,
+with the profile taking precedence.
+
+The budget uses estimated incremental spend (`paid_usd`). Comparable
+`cost_usd` drives cost per pass. Judge charges and fixed plan fees are
+outside the trial budget. A missing paid estimate blocks a capped plan.
 
 ## Get started
 

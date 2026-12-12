@@ -53,7 +53,7 @@ interface SiteData {
   heading?: { title?: string; lede?: string; eyebrow?: string };
   generated_at: string;
   pass_threshold: number;
-  runs: { id: string; generated_at: string; total_cost_usd: number; trials: number }[];
+  runs: { id: string; generated_at: string; total_cost_usd: number; total_paid_usd?: number | null; trials: number }[];
   tasks: { task: string; eras: Era[] }[];
   /** Plik z surowymi danymi obok strony — stopka linkuje do niego tylko, gdy jest podany. */
   data_file?: string;
@@ -151,6 +151,7 @@ function buildSiteData(
       id: run_id,
       generated_at: report.generated_at,
       total_cost_usd: report.total_cost_usd,
+      total_paid_usd: report.total_paid_usd,
       trials: report.trials,
     })),
     tasks: [...tasks.entries()]

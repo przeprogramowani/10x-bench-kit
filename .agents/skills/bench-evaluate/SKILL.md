@@ -15,6 +15,8 @@ description: >-
 
 # bench-evaluate — run and evaluate
 
+Use profile names unchanged in `--models`. Show the CLI, concrete model and `auth` for each. Subscription dry runs assume full coverage and cannot dispatch yet. Keep the same profile ID for top-ups and a fresh ID for any change of model or auth. Budget against paid spend. Report API-equivalent cost and judge charges separately.
+
 The second of three skills: create task (bench-create-task) →
 **evaluate** (this one) → analysis (bench-analysis).
 

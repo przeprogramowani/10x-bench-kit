@@ -14,6 +14,8 @@ description: >-
 
 # bench-status — is this instance ready, and what is next
 
+Resolve names in `model_profiles` before listing CLI, model and `auth`. Check the API judge separately. A subscription profile currently supports planning only. Explain the isolation and overage checks still needed. Never substitute a key automatically.
+
 The entry point of an instance. It proves the instance can do real work
 **on the company's own tasks** — there is no demo task to rehearse on —
 and hands over to the skill that moves it forward:
