@@ -1,3 +1,6 @@
+import type { Interruption } from "./quota.ts";
+import { paid, type BillingType } from "./billing.ts";
+import type { ResolvedModel } from "./harness.ts";
 /**
  * Kolejka biegu `bench run` — stan na dysku, jeden pisarz (supervisor).
  *
@@ -54,6 +57,13 @@ export interface Job {
   timeout_s: number;
   memory_mb: number | null;
   projected_usd: number | null;
+  identity?: ResolvedModel["identity"];
+  billing?: BillingType;
+  paid_usd?: number | null;
+  duration_s?: number | null;
+  account?: Interruption["account"];
+  account_limit?: number;
+  interruptions?: Interruption[];
   phase: JobPhase;
   /** Dlaczego czeka / czym się skończyło (dla człowieka). */
   reason: string | null;
@@ -196,12 +206,18 @@ export function dispatchOrder<T extends { task: string; model: string; trial: nu
 }
 
 /** Wydatek biegu: zakończone + w toku; przekroczenie = koniec zlecania i zatrzymanie prób w toku. */
-export function budgetState(jobs: Pick<Job, "phase" | "cost_usd" | "live">[], budget: number | null) {
-  const spent = jobs.reduce((acc, j) => acc + (j.cost_usd ?? 0), 0);
+export function budgetState(jobs: Pick<Job, "phase" | "cost_usd" | "live" | "paid_usd" | "billing" | "interruptions">[], budget: number | null) {
+  const settled = jobs.filter(j => j.phase !== "starting" && j.phase !== "running");
+  const partials = jobs.flatMap(j => j.interruptions ?? []);
+  const spent = partials.reduce((s, i) => s + (i.paid_usd ?? 0), 0) + settled.reduce((acc, j) => acc + (paid(j) ?? 0), 0);
+  const unknown = partials.some(i => i.paid_usd === null)
+    || settled.some(j => j.paid_usd === null || (j.billing === "subscription" && j.cost_usd != null && paid(j) === null))
+    || jobs.some(j => (j.phase === "running" || j.phase === "starting") &&
+      j.live?.billing === "subscription" && paid(j.live) === null);
   const live = jobs
     .filter((j) => j.phase === "starting" || j.phase === "running")
-    .reduce((acc, j) => acc + (j.live?.cost_usd ?? 0), 0);
-  return { spent, live, over: budget !== null && spent + live > budget };
+    .reduce((acc, j) => acc + (paid(j.live) ?? 0), 0);
+  return { spent, live, unknown, over: budget !== null && (unknown || spent + live > budget) };
 }
 
 /** Szacunek pamięci próby bez jawnego limitu (resources.memory_mb / task.memory_mb) — tylko do dopuszczenia. */

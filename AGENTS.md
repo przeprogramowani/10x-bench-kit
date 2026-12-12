@@ -57,16 +57,36 @@ procedury (pliki obok SKILL.md) dopiero, gdy są potrzebne:
   zamykają erę porównywalności; raport/PR mówi to wprost.
 - **Izolacja materiałów oceny** — nic z `evaluation-pool/` nie trafia
   do `tasks/` ani do workspace'u agenta.
-- **Budżet zamiast rytuału zgody** — kosztów pilnuje
-  `defaults.max_cost_usd`: sufit na CAŁY bieg macierzy (`bench run`
-  robi projekcję z historii przed startem i odmawia startu, gdy
-  projekcja go przekracza — kod 3; w trakcie liczy koszt zakończonych
-  prób + koszt prób w toku z pulsu i po przekroczeniu przestaje zlecać
-  oraz zatrzymuje próby w toku — zachowane z `stopped`, bez oceny);
-  przed startem sprawdza też środki u dostawcy — limit klucza
-  i kredyty konta OpenRouter — i odmawia, gdy są mniejsze niż projekcja;
-  koszt faktyczny raportuje się po fakcie, a zgody człowieka wymaga
-  tylko podnoszenie budżetu.
+- **Profile modeli** — `defaults.models` i `--models` pozostają listami
+  identyfikatorów. Można mieszać bezpośrednie ID (API) z nazwami
+  z opcjonalnej mapy `model_profiles`. W profilu `model` wybiera CLI
+  i dostawcę, a `auth` przyjmuje `api_key` albo `subscription`. Nie pytaj
+  o typ abonamentu. Pokazuj nazwę, konkretny model, CLI i sposób logowania.
+  Do top-upu używaj tej samej nazwy. Zmiana modelu lub `auth` wymaga nowej
+  nazwy. Sędzia ma osobne `judge.model` z bezpośrednim ID modelu API.
+  Sekrety pozostają w środowisku operatora. Sprawdzaj wyłącznie ich obecność.
+- **Subskrypcje są tylko do symulacji** — wyłącznie natywne
+  `claude-code:` i `codex:` w `bench run --dry-run`. Symulacja zakłada
+  pełne pokrycie. Nie potwierdza logowania, limitów ani braku dopłat.
+  Oczekująca próba subskrypcyjna blokuje start całej macierzy. Nie
+  przełączaj na klucz ani nie pomijaj profili bez zlecenia użytkownika.
+  Nie kopiuj sesji CLI ani tokenów operatora do kontenera.
+- **Budżet całego biegu** — `defaults.max_cost_usd` ogranicza dodatkowy
+  wydatek na próby (`paid_usd`). Kod 3 może oznaczać przekroczoną lub niepełną
+  projekcję przy ustawionym limicie. Przy braku ceny sprawdź `pricing`.
+  Podniesienie budżetu wymaga zgody użytkownika. Po przekroczeniu limitu
+  supervisor wstrzymuje zlecanie i zatrzymuje próby w toku (zachowane
+  z `stopped`, bez oceny). Raportuj wydatki zakończonych prób i puls prób
+  w toku, oznacz szacunki. Sędzia i stała opłata za abonament są poza limitem.
+- **Środki OpenRouter** — przed startem sprawdź przez runner limit
+  klucza i kredyty konta. Kod 3 może też oznaczać brak środków na
+  próby rozliczane przez OpenRouter lub wyczerpanie środków sędziego.
+  Nie omijaj tej kontroli bez decyzji użytkownika.
+- **Porównania** — zachowaj kolejność z bench-analysis. Najpierw
+  wiarygodność wyniku, potem jakość zaliczonych prób i koszt API (`cost_usd`) na
+  zaliczenie. `duration_s` mierzy sesję agenta bez kolejki i oceny.
+  `cost_source: null` oznacza nieznany koszt, nawet przy liczbowym zerze.
+  Nie przepisuj historycznych wyników ani prób w celu dodania profili.
 - **Próba opłacona jest święta** — zachowane próby (`attempts/`,
   kontrakt .bench-kit/ATTEMPT_FORMAT.md) są nienaruszalne i nigdy nie
   są wyrzucane; zmiana rubryki/sędziego to RE-OCENA zachowanych prób

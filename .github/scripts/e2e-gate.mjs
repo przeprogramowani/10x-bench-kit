@@ -68,6 +68,21 @@ check(attempt.execution?.timed_out === false, `próba demo trafiła w timeout ($
 check(existsSync(join(attemptDir, "workspace")), "brak workspace/ w zachowanej próbie");
 check(existsSync(patchPath) && statSync(patchPath).size > 0, "patch.diff pusty — agent nie zmienił nic");
 
+// Nazwa profilu zostaje w historii, a CLI dostaje konkretny model.
+const metrics = readJson(join(attemptDir, "metrics.json"));
+for (const [name, record] of Object.entries({ attempt, result })) {
+  check(record.model === "ci-api", `${name}: zgubiona nazwa profilu`);
+  check(record.identity?.model === process.env.TRIAL_MODEL && record.identity?.auth === "api_key",
+    `${name}: niezgodna tożsamość modelu`);
+}
+check(Number.isFinite(metrics.cost_usd) && metrics.cost_usd > 0, "brak kosztu płatnej próby demo");
+for (const [name, record] of Object.entries({ attempt, metrics, result })) {
+  check(record.billing === "api" && record.paid_source === "estimate" && record.paid_usd === metrics.cost_usd,
+    `${name}: niezgodne rozliczenie próby API`);
+}
+check(result.duration_s === metrics.duration_s && result.cost_usd === metrics.cost_usd,
+  "ocena zmieniła czas lub koszt sesji");
+
 // --- 2. sędzia: struktura, nie opinia ----------------------------------
 if (check(existsSync(judgePath), "brak judge.json obok zachowanej próby")) {
   const [verdict] = readJson(judgePath);

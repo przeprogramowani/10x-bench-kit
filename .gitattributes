@@ -1,0 +1,6 @@
+# Końce linii LF w repo i w każdej instancji (init kopiuje ten plik).
+# Git for Windows ma domyślnie core.autocrlf=true: bez tego pliku skrypty
+# kontenera (.bench-kit/docker/trial.sh, *.mjs) i guardy z evaluation-pool
+# lądowały z CRLF, a bash w kontenerze padał na `bash\r`.
+* text=auto eol=lf
+*.png binary

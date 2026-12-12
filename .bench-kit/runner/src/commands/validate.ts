@@ -37,7 +37,7 @@ import { findInstanceRoot, listTaskNames, readYamlFile } from "../lib/instance.t
 import { CheckFileSchema } from "../schemas/check.ts";
 import { parseRubric } from "../lib/judge.ts";
 import { detectEngine, ensureBaseImage, removeTree } from "../lib/containers.ts";
-import { HARNESSES, parseModelId, underlyingModel, unknownHarnessPrefix } from "../lib/harness.ts";
+import { HARNESSES, resolveModel, subscriptionBlock, parseModelId, underlyingModel, unknownHarnessPrefix } from "../lib/harness.ts";
 import { applyPrepare, buildStartWorkspace, runAssertions } from "../lib/reference.ts";
 import { localPinClone } from "../lib/pin-source.ts";
 import { gitAuthArgs } from "../lib/git-auth.ts";
@@ -163,10 +163,10 @@ function checkCommitExists(url: string, commit: string): string | null {
  * kontra katalog OpenRouter. Literówka w id inaczej wychodzi dopiero jako
  * opłacona próba z błędem dostawcy. Modele spoza OpenRouter — pomijane.
  */
-export function checkOpenRouterIds(config: Pick<BenchConfig, "defaults" | "judge">, catalog: Set<string>): Issue[] {
+export function checkOpenRouterIds(config: Pick<BenchConfig, "defaults" | "judge" | "model_profiles">, catalog: Set<string>): Issue[] {
   const issues: Issue[] = [];
   const entries = [
-    ...config.defaults.models.map((id) => ({ field: "defaults.models", id })),
+    ...config.defaults.models.map((id) => ({ field: "defaults.models", id: resolveModel(id, config).identity.model })),
     { field: "judge.model", id: config.judge.model },
   ];
   for (const { field, id } of entries) {
@@ -183,8 +183,8 @@ export function checkOpenRouterIds(config: Pick<BenchConfig, "defaults" | "judge
 }
 
 /** Ile id z configu sprawdza checkOpenRouterIds (0 = faza katalogu pominięta). */
-function openRouterIdsIn(config: Pick<BenchConfig, "defaults" | "judge">): number {
-  return [...config.defaults.models, config.judge.model].filter((id) => openRouterCatalogId(id) !== null).length;
+function openRouterIdsIn(config: Pick<BenchConfig, "defaults" | "judge" | "model_profiles">): number {
+  return [...config.defaults.models.map(id => resolveModel(id, config).identity.model), config.judge.model].filter((id) => openRouterCatalogId(id) !== null).length;
 }
 
 export async function validateCommand(args: string[]): Promise<number> {
@@ -235,7 +235,10 @@ export async function validateCommand(args: string[]): Promise<number> {
   // "swoich" odpowiedzi.
   const judgeIdentity = config ? underlyingModel(config.judge.model) : null;
   for (const model of config?.defaults.models ?? []) {
-    const identity = underlyingModel(model);
+    const spec = resolveModel(model, config!);
+    const block = subscriptionBlock(spec);
+    if (block) report({ level: "warn", where: "bench.config.yaml", message: block });
+    const identity = spec.identity.underlying;
     if (model === config?.judge.model || (identity && identity === judgeIdentity)) {
       report({
         level: "error",

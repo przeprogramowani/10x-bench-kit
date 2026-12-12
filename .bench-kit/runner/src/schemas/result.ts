@@ -1,3 +1,4 @@
+import { Identity, Billing } from "../lib/billing.ts";
 import { z } from "zod";
 
 /**
@@ -67,6 +68,10 @@ export const ResultSchema = z.object({
   task: z.string().min(1),
   /** Identyfikator ocenianego modelu (jak podany do opencode). */
   model: z.string().min(1),
+  identity: Identity.optional(),
+  billing: Billing.optional(),
+  paid_usd: z.number().nonnegative().nullable().optional(),
+  paid_source: z.enum(["estimate", "covered", "metered"]).nullable().optional(),
   /** Numer próby, licząc od 1. */
   trial: z.number().int().positive(),
   scores: Scores,

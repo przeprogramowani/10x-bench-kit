@@ -403,6 +403,8 @@ const freshness = runnerFreshness();
 const taskRates = new Map();
 const resultsRoot = join(root, "results");
 const attemptsRoot = join(root, "attempts");
+const paidTotal = (rows) => rows.every(r => typeof r.paid_usd === "number")
+  ? rows.reduce((sum, r) => sum + r.paid_usd, 0) : null;
 const tasks = [];
 const eras = new Set();
 
@@ -447,8 +449,15 @@ for (const task of dirs(resultsRoot)) {
         // Bramka z runnera (guardy zielone + judge ≥ próg); wyniki sprzed
         // bramki — legacy próg sumy.
         passed: r.passed ?? r.total >= threshold,
-        cost_usd: r.cost_usd ?? 0,
-        cost_known: r.cost_source !== null,
+        cost_usd: r.cost_source === null ? 0 : r.cost_usd ?? 0,
+        cost_source: r.cost_source,
+        tokens: r.tokens,
+        paid_source: r.paid_source,
+        identity: r.identity,
+        billing: r.billing ?? "api",
+        paid_usd: r.paid_usd !== undefined ? r.paid_usd
+          : r.billing === "subscription" || r.cost_source === null ? null : r.cost_usd ?? null,
+        cost_known: r.cost_source !== null && typeof r.cost_usd === "number",
         duration_s: r.duration_s ?? null,
         scores: r.scores ?? {},
         breakdown: trialBreakdown(join(resultsRoot, task, modelDir, trialDir), join(attemptsRoot, task, modelDir, trialDir), r),
@@ -514,6 +523,9 @@ for (const task of dirs(resultsRoot)) {
       exclusion_rate: excluded / (n + excluded),
       other_era_trials: otherEra,
       stale_reasons: [...staleReasons],
+      identity: trials[0].identity,
+      billing: trials[0].billing,
+      paid_usd: paidTotal(trials),
       spend_usd: spend,
       cost_unknown_trials: costUnknown,
       mean_cost_usd: meanCost,
@@ -635,11 +647,15 @@ for (const task of dirs(resultsRoot)) {
   // wniosek — dwa osobne szablony rozjeżdżały się na tych samych danych.
   const siteRows = measured.map((m) => ({
     model: m.model_id,
+    identity: m.identity,
+    billing: m.billing,
+    paid_usd: m.paid_usd,
+    unknown_cost_trials: m.cost_unknown_trials,
     task,
     trials: m.trials,
     median_total: m.median_total ?? 0,
     // mediana, żeby kolumna "Koszt próby" znaczyła na obu stronach to samo
-    median_cost_usd: median(m.trials_detail.map((t) => t.cost_usd)),
+    median_cost_usd: median(m.trials_detail.filter(t => t.cost_known).map((t) => t.cost_usd)) ?? 0,
     // dokładny koszt użytecznego wyniku z faktycznych kosztów, nie z mediany
     cost_per_pass: m.expected_cost_per_pass,
     median_judge_cost_usd: null,
@@ -690,6 +706,7 @@ for (const task of dirs(resultsRoot)) {
             : null,
         }
       : null,
+    paid_usd: paidTotal(measured),
     spend_usd: measured.reduce((s, m) => s + m.spend_usd, 0),
   });
 }
@@ -835,6 +852,7 @@ const out = {
     below_best: belowBest,
     decision: qualityDecision,
   },
+  total_paid_usd: paidTotal(tasks),
   total_spend_usd: tasks.reduce((s, t) => s + t.spend_usd, 0),
 };
 
@@ -872,7 +890,7 @@ if (htmlPath) {
     },
     generated_at: out.generated_at,
     pass_threshold: threshold,
-    runs: [{ id: "summary", generated_at: out.generated_at, total_cost_usd: out.total_spend_usd, trials: 0 }],
+    runs: [{ id: "summary", generated_at: out.generated_at, total_cost_usd: out.total_spend_usd, total_paid_usd: out.total_paid_usd, trials: 0 }],
     // Jakość i cena — pole opcjonalne szablonu, jak evaluation: podaje je
     // tylko ten skill, więc w `bench leaderboard` sekcji nie ma.
     quality: out.quality,

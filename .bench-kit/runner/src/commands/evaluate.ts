@@ -1,3 +1,4 @@
+import { paid, billingFields } from "../lib/billing.ts";
 /**
  * bench evaluate — ocenia ZACHOWANE PRÓBY (kontrakt ATTEMPT_FORMAT.md)
  * i produkuje result.json w kanonicznym drzewie wyników `results/`
@@ -177,7 +178,7 @@ function findAttempts(dir: string): AttemptRef[] {
     }
     for (const name of readdirSync(current)) {
       const full = join(current, name);
-      if (statSync(full).isDirectory() && !/\.(superseded|aborted)-/.test(name)) walk(full);
+      if (statSync(full).isDirectory() && !/\.(superseded|aborted|quota)-/.test(name)) walk(full);
     }
   };
   walk(dir);
@@ -305,6 +306,11 @@ export async function evaluateCommand(args: string[]): Promise<number> {
     }
     console.log(`bench evaluate: ${attempts.length} zachowanych prób(y)`);
 
+    const judgeIdentity = underlyingModel(config.judge.model);
+    for (const { meta } of attempts) {
+      if (!meta.quota && !meta.infra_failure && judgeIdentity && underlyingModel(meta.identity?.model ?? meta.model) === judgeIdentity)
+        throw new Error(`${meta.model}: model sędziego jest taki sam jak oceniany`);
+    }
     const verdictRaw = opts.verdict ? readFileSync(opts.verdict, "utf8") : null;
     // Sędzia jest stały (era): werdykt agenta musi pochodzić od modelu
     // sędziego z configu. Porównanie po tożsamości modelu — agent zna swój
@@ -338,6 +344,7 @@ export async function evaluateCommand(args: string[]): Promise<number> {
 
     for (const { dir, meta } of attempts) {
       const label = `${meta.task} × ${meta.model} × próba ${meta.trial}`;
+      if (meta.quota) continue;
       if (meta.infra_failure) {
         const why = meta.resource_kill
           ? "próba zabita sygnałem (nieinterpretowalna — patrz signal.json)"
@@ -592,6 +599,10 @@ export async function evaluateCommand(args: string[]): Promise<number> {
         const result: Result = ResultSchema.parse({
           task: meta.task,
           model: meta.model,
+          identity: meta.identity,
+          billing: meta.billing ?? "api",
+          paid_usd: meta.paid_usd === undefined ? paid({ ...metrics, billing: meta.billing }) : meta.paid_usd,
+          paid_source: meta.paid_source === undefined ? billingFields(metrics, meta.billing === "subscription" ? "subscription" : "api_key").paid_source : meta.paid_source,
           trial: meta.trial,
           scores,
           total: Math.min(1, Math.max(0, total)),
@@ -600,7 +611,7 @@ export async function evaluateCommand(args: string[]): Promise<number> {
           cost_usd: metrics.cost_usd ?? 0,
           // null = koszt nieznany (harness bez kosztu i bez ceny) — cost_usd
           // ma wtedy 0 tylko z kontraktu schematu; konsumenci czytają to pole.
-          cost_source: typeof metrics.cost_usd === "number" ? (metrics.cost_source ?? "harness") : null,
+          cost_source: typeof metrics.cost_usd === "number" ? (metrics.cost_source === undefined ? "harness" : metrics.cost_source) : null,
           judge_cost_usd: judgeCostUsd,
           duration_s: metrics.duration_s ?? 0,
           tokens: { input: metrics.tokens?.input ?? 0, output: metrics.tokens?.output ?? 0 },

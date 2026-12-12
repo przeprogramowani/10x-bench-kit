@@ -6,6 +6,41 @@ porównywalności wyników — dashboard nie miesza wyników sprzed i po takim
 release. Zmiany łamiące schemat `task.yaml` lub `bench.config.yaml` zawsze
 są `[scoring-breaking]` i wymagają noty migracyjnej.
 
+## 0.44.0 — 2026-12-12
+
+**Środki dostawcy, awarie środowiska i jakość zaliczonych prób.**
+Neutralny — bez zmian bramki zaliczenia, stempli ery i formatu prób.
+
+- Runner sprawdza limit klucza i kredyty OpenRouter dla wybranych tras
+  i sędziego. Przy awarii środowiska wstrzymuje zlecanie do wznowienia.
+- Opcjonalny obraz instancji, cache Go i wykrywanie zawieszenia CLI
+  ułatwiają pomiary w dużych repozytoriach.
+- Analiza porównuje skuteczność, jakość zaliczonych prac i koszt API.
+  Zachowuje osobną kwotę wydatków. Zmiana istniejącej rubryki wymaga
+  nowej wersji i ponownej oceny zachowanych prób.
+
+## 0.43.0 — 2026-12-12
+
+**Profile modeli i rozliczenia prób.** Neutralny — scoring, próg
+zaliczenia, sędzia i stemple ery pozostają bez zmian. Dotychczasowe
+identyfikatory modeli i zachowane wyniki API działają bez migracji.
+
+- Opcjonalne `model_profiles` łączą konkretny model z `auth: api_key`
+  lub `auth: subscription`. Nazwa profilu identyfikuje osobną historię.
+  Subskrypcje Claude Code i Codexa obsługuje na razie tylko symulacja
+  `bench run --dry-run` przy założeniu pełnego pokrycia. Próba wykonania
+  takiego planu kończy się przed startem, bez przełączenia na klucz.
+- Kontener próby dostaje klucz wybranego dostawcy. Dla własnego dostawcy
+  OpenCode `acme/model` użyj `ACME_API_KEY`. Profile OpenCode wymagają
+  usunięcia `OPENCODE_CONFIG_CONTENT`. Bezpośrednie ID nadal pozwalają
+  użyć konfiguracji JSON wybranego dostawcy.
+- Budżet i projekcja używają `paid_usd`. Raporty pokazują dodatkowy
+  wydatek osobno od porównawczego kosztu API i opłat sędziego.
+  Nieznana projekcja płatnych prób blokuje start z limitem.
+- README template’u i nowych instancji zawierają przykład profili.
+  AGENTS.md i skille opisują symulację, dobór profilu i raportowanie
+  kosztów. Istniejące pliki README i konfiguracje pozostają bez zmian.
+
 ## 0.42.0 — 2026-11-27
 
 **Pierwszy bieg kursu bez obejść: awarie harnessu nie udają porażek

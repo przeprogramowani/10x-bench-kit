@@ -79,7 +79,7 @@ const ofUnit = (k, n, unit) => k + " z " + n + " " + unit;
 // Koszt nieznany (żadna próba nie ma ceny — unknown_cost_trials) to nie $0:
 // pokazujemy "nieznany", a koszt dobrego wyniku nie istnieje.
 const costUnknown = r => (r.unknown_cost_trials ?? 0) >= r.trials && r.trials > 0;
-const costPerPass = r => (r.passed > 0 && !costUnknown(r)
+const costPerPass = r => (r.passed > 0 && !r.unknown_cost_trials && r.cost_per_pass !== null
   ? (r.cost_per_pass ?? r.median_cost_usd * r.trials / r.passed)
   : null);
 
@@ -176,6 +176,8 @@ function tableHtml(rows, threshold) {
       return head + '<tr>' +
         '<td class="model"><span class="swatch" style="background:' + colorOf(r.model) + '"></span>' +
           esc(short(r.model)) + '<span class="full">' + esc(r.model) +
+          (r.identity ? " · " + esc(r.identity.model) + " · " + esc(r.identity.auth) : "") +
+          (r.paid_usd !== undefined ? " · płatne " + (r.paid_usd === null ? "?" : fmt.cost(r.paid_usd)) : "") +
           (r.stale ? " · run " + esc(r.run_id) + " (" + fmt.date(r.run_at) + ")" : "") + '</span></td>' +
         '<td>' + reliabilityCell(r) + '</td>' +
         '<td class="num">' + ofUnit(r.passed, r.trials, "prób") +
@@ -635,7 +637,9 @@ function render() {
     '<div class="tile"><div class="v">' + DATA.runs.length + '</div><div class="l">runów benchmarku</div></div>' +
     '<div class="tile"><div class="v">' + DATA.tasks.length + '</div><div class="l">zadań</div></div>' +
     '<div class="tile"><div class="v">' + models.length + '</div><div class="l">modeli</div></div>' +
-    (lastRun ? '<div class="tile"><div class="v">' + fmt.cost(lastRun.total_cost_usd) + '</div><div class="l">koszt prób ostatniego runu</div></div>' : "") +
+    (lastRun ? '<div class="tile"><div class="v">' + fmt.cost(lastRun.total_cost_usd) + '</div><div class="l">koszt prób ostatniego runu' +
+      (lastRun.total_paid_usd === undefined ? "" : " · płatne " + (lastRun.total_paid_usd === null ? "?" : fmt.cost(lastRun.total_paid_usd))) +
+      '</div></div>' : "") +
     "</div>" + overallHtml() + qualityHtml(DATA.quality);
   for (const task of DATA.tasks) {
     const current = task.eras.find(e => e.current);

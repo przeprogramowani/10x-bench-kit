@@ -145,6 +145,35 @@ All benchmark work goes through three skills (installed in \`${skillRoot}/\`):
 
 Skills leave files in the working tree and end with a commit plan; you review and commit.
 
+## Choose how each model runs
+
+Existing model IDs use API keys. For named routes, merge this example into
+\`bench.config.yaml\`, keeping your other \`defaults\` fields.
+
+\`\`\`yaml
+model_profiles:
+  sonnet-api: { model: "claude-code:claude-sonnet-5", auth: api_key }
+  sonnet-sub: { model: "claude-code:claude-sonnet-5", auth: subscription }
+  codex-sub: { model: "codex:gpt-5.1-codex", auth: subscription }
+
+defaults:
+  models: [sonnet-api, "codex:gpt-5.1-codex"]
+\`\`\`
+
+The concrete model selects the CLI. Each profile has its own history.
+Use a new name if you change the model or \`auth\`. Keep secrets in the
+host environment and use a separate API model ID for \`judge.model\`.
+
+Ask **bench-evaluate** to dry-run \`sonnet-api\`, \`sonnet-sub\` and \`codex-sub\`
+together. Native Claude Code and Codex subscriptions are planning only.
+A dry run assumes full coverage. Pending subscription trials block the
+whole live plan without falling back to an API key. Keep API routes in
+\`defaults.models\` for live runs.
+
+The budget tracks incremental trial spend (\`paid_usd\`). API charges may be
+estimates. **bench-analysis** compares reliability, quality of passing work
+and API-equivalent cost (\`cost_usd\`) per pass. Judge charges are separate.
+
 ## What lives where
 
 | Path | Contents |
@@ -172,16 +201,31 @@ Release notes: ${(templateSource || "https://github.com/przeprogramowani/10x-ben
  * pożycza pakiet `yaml` z `.bench-kit/runner/node_modules`. Porażka
  * degraduje do warninga, nigdy nie blokuje.
  */
+/**
+ * Komenda `npm ci` dla spawnSync. Na Windowsie `npm` to `npm.cmd`: spawnSync
+ * bez powłoki kończy się ENOENT, a plików .cmd Node nie uruchamia bez
+ * `shell` (CVE-2024-27980). Stała komenda jako jeden string — bez argumentów
+ * z zewnątrz i bez ostrzeżenia DEP0190 (args + shell: true).
+ */
+export function npmCiCommand(platform = process.platform) {
+  return platform === "win32"
+    ? { command: "npm ci --no-audit --no-fund", args: [], shell: true }
+    : { command: "npm", args: ["ci", "--no-audit", "--no-fund"], shell: false };
+}
+
 function installRunnerDependencies(targetDir) {
   const runnerDir = join(targetDir, ".bench-kit", "runner");
   if (!existsSync(join(runnerDir, "package.json"))) return "skipped";
   log("instaluję zależności runnera (npm ci w .bench-kit/runner)");
-  const result = spawnSync("npm", ["ci", "--no-audit", "--no-fund"], {
+  const npm = npmCiCommand();
+  const result = spawnSync(npm.command, npm.args, {
     cwd: runnerDir,
     encoding: "utf8",
+    shell: npm.shell,
   });
   if (result.status !== 0) {
-    log(`npm ci padło (${(result.stderr ?? "").trim().split("\n").pop() ?? ""})`);
+    const reason = result.error?.message ?? (result.stderr ?? "").trim().split("\n").pop() ?? "";
+    log(`npm ci padło (${reason})`);
     return "failed";
   }
   return "installed";

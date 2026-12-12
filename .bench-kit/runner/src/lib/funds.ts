@@ -41,6 +41,16 @@ export function usesOpenRouter(models: string[]): boolean {
   });
 }
 
+/** null means no OpenRouter calls. Judge fees are outside the trial projection. */
+export function openRouterProjection(
+  jobs: ReadonlyArray<{ identity: { model: string }; projected_usd: number | null }>,
+  judge: string | null,
+): number | null {
+  const routed = jobs.filter(j => usesOpenRouter([j.identity.model]));
+  if (!routed.length && !(judge && usesOpenRouter([judge]))) return null;
+  return routed.reduce((sum, j) => sum + (j.projected_usd ?? 0), 0);
+}
+
 async function getJson(path: string, key: string, fetchFn: typeof fetch): Promise<Record<string, unknown> | string> {
   try {
     const response = await fetchFn(`${API}${path}`, {
@@ -114,6 +124,9 @@ export function fundsVerdict(f: Funds, projectedUsd: number): FundsVerdict {
     f.key_remaining !== null && f.key_remaining === f.available
       ? "podnieś limit klucza (openrouter.ai → Settings → Keys)"
       : "doładuj konto OpenRouter (openrouter.ai → Credits)";
+  if (f.available === 0 && projectedUsd === 0) {
+    return { level: "refuse", message: `brak środków OpenRouter (${where}) — ${short}` };
+  }
   if (f.available < projectedUsd) {
     return {
       level: "refuse",

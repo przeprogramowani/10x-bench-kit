@@ -11,6 +11,27 @@ Wersja formatu: pole `format` w `attempt.json` (obecnie `1`).
 `bench evaluate` odmawia oceny formatu nowszego niż zna; zmiana łamiąca
 układ katalogu = bump `format` + nota migracyjna w CHANGELOG.
 
+## Profile i rozliczenia
+
+Pole `model` przechowuje nazwę profilu lub bezpośredni identyfikator.
+Opcjonalne `identity` w planie, próbie i wyniku zawiera konkretny `model`,
+`auth` oraz `underlying` do porównań z sędzią. Zmiana modelu lub sposobu
+logowania wymaga nowej nazwy. Stare próby pozostają bez zmian.
+
+`cost_usd` oznacza koszt porównawczy przy cenach API. `cost_source: null`
+oznacza brak wyceny nawet przy liczbowym zerze. `duration_s` mierzy sesję
+agenta, bez oczekiwania w kolejce i oceny. `billing` przyjmuje `api` lub
+`subscription`. `paid_usd` to dodatkowy wydatek, a `paid_source` wskazuje
+szacunek (`estimate`), pomiar (`metered`) lub potwierdzone pokrycie
+(`covered`). Jawne `null` zachowuje niewiadomą. Dla starszych danych API
+wydatek odpowiada znanemu kosztowi. Sędzia ma osobne `judge_cost_usd`.
+
+Obsługa subskrypcji pozostaje zablokowana przed wykonaniem. Kontrakt
+kolejki przewiduje potwierdzone przerwanie `quota` z UUID wykonania,
+kontem, oknami resetu, czasem i wydatkiem. Archiwum
+`trial-N.quota-<UUID>` zachowuje częściową pracę poza oceną i historią
+ukończonych prób. Sam HTTP 429 nie potwierdza wyczerpania subskrypcji.
+
 ## Układ katalogu
 
 ```

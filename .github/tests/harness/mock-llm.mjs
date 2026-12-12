@@ -108,6 +108,24 @@ createServer((req, res) => {
       return;
     }
     const isModel = req.method === "POST" && /\/(messages|responses)(\?|$)/.test(req.url);
+    if (isModel && process.env.MOCK_EXPECT_AUTH) {
+      const expected = process.env.MOCK_EXPECT_AUTH;
+      const actual = req.headers.authorization && req.headers["x-api-key"] ? "both"
+        : req.headers.authorization ? "bearer" : req.headers["x-api-key"] ? "x-api-key" : "none";
+      if (actual !== expected) {
+        log("AUTH MISMATCH");
+        res.writeHead(403);
+        return res.end();
+      }
+    }
+    if (isModel && ["401", "429"].includes(process.env.MOCK_STATUS)) {
+      const status = Number(process.env.MOCK_STATUS);
+      log("mock status " + status);
+      res.writeHead(status, { "content-type": "application/json" });
+      return res.end(JSON.stringify({ type: "error", error: status === 401
+        ? { type: "authentication_error", message: "Expired test login" }
+        : { type: "rate_limit_error", message: "Test quota exhausted" } }));
+    }
     const wait = isModel && modelCalls++ > 0 ? delayMs : 0;
     setTimeout(() => {
       if (req.method === "POST" && /\/messages(\?|$)/.test(req.url)) return anthropic(body, res);

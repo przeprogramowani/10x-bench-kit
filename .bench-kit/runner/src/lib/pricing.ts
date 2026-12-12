@@ -145,7 +145,7 @@ export async function fetchOpenRouterCatalog(): Promise<Catalog> {
 }
 
 export function resolvePrice(spec: HarnessModel, config: BenchConfig, catalog: Catalog | null): ResolvedPrice | null {
-  const configured = config.pricing?.[spec.id];
+  const configured = config.pricing?.[spec.id] ?? config.pricing?.[spec.identity?.model ?? spec.id];
   if (configured) return { ...configured, source: "config" };
   const slug = catalogSlugFor(spec);
   const listed = slug && catalog ? catalog.get(slug) : undefined;
@@ -184,7 +184,13 @@ export function priceTokens(tokens: Tokens, price: Price): number {
 export function finalizeCost(metrics: Record<string, unknown>, spec: HarnessModel, price: ResolvedPrice | null): string | null {
   const policy = costPolicy(spec);
   if (policy === "harness") return null;
-  if (policy === "harness-or-priced" && metrics.cost_source === "harness" && typeof metrics.cost_usd === "number") return null;
+  const zeroSubscription = spec.identity?.auth === "subscription" && metrics.cost_usd === 0;
+  if (zeroSubscription) {
+    metrics.harness_cost_usd = 0;
+    metrics.cost_usd = null;
+    metrics.cost_source = null;
+  }
+  if (!zeroSubscription && policy === "harness-or-priced" && metrics.cost_source === "harness" && typeof metrics.cost_usd === "number") return null;
   const tokens = (metrics.tokens ?? {}) as Tokens;
   if (tokens.input === null || tokens.input === undefined || tokens.output === null || tokens.output === undefined) {
     return null; // adapter nie odtworzył tokenów — incomplete już opisane

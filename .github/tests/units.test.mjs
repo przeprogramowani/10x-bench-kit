@@ -829,6 +829,56 @@ test("bench run: odmowa z powodu SZACUNKU mówi, jak dojść do projekcji z fakt
   assert.match(over.stderr, /z `--trials 1` \(3 prób, projekcja ~\$2\.10 — mieści się w budżecie\)/);
 });
 
+test("doctor: końce linii — CRLF w trial.sh to BRAK, autocrlf bez .gitattributes to WARN", async () => {
+  const { lineEndingsCheck } = await command("doctor.ts");
+  const crlf = lineEndingsCheck("/x", { trialSh: "#!/usr/bin/env bash\r\necho\r\n", autocrlf: "true", gitattributesLf: false });
+  assert.equal(crlf.status, "BRAK");
+  assert.match(crlf.detail, /bash\\r/);
+  assert.match(crlf.fix, /eol=lf/);
+  const risky = lineEndingsCheck("/x", { trialSh: "#!/usr/bin/env bash\necho\n", autocrlf: "true", gitattributesLf: false });
+  assert.equal(risky.status, "WARN");
+  assert.equal(lineEndingsCheck("/x", { trialSh: "#!/usr/bin/env bash\n", autocrlf: "true", gitattributesLf: true }).status, "OK");
+  assert.equal(lineEndingsCheck("/x", { trialSh: null, autocrlf: "", gitattributesLf: false }).status, "OK");
+  // Template sam niesie .gitattributes z LF, a update synchronizuje go do instancji.
+  assert.match(readFileSync(join(ROOT, ".gitattributes"), "utf8"), /^\* text=auto eol=lf$/m);
+  const { SHARED_ROOT_FILES } = await import(join(ROOT, ".bench-kit", "bootstrap", "zones.mjs"));
+  assert.ok(SHARED_ROOT_FILES.includes(".gitattributes"));
+});
+
+test("workspace prób: core.autocrlf=false wygrywa z autocrlf hosta (checkout zostawia LF)", async () => {
+  const { initWorkspace } = await lib("pin-source.ts");
+  const base = tempDir("bench-crlf-");
+  const src = join(base, "src");
+  execFileSync("git", ["init", "-q", src]);
+  writeFileSync(join(src, "run.sh"), "#!/usr/bin/env bash\necho ok\n");
+  execFileSync("git", ["-C", src, "add", "."]);
+  execFileSync("git", ["-C", src, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x"]);
+  const sha = execFileSync("git", ["-C", src, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+  const ws = join(base, "ws");
+  initWorkspace(ws, "test");
+  assert.equal(execFileSync("git", ["-C", ws, "config", "--local", "core.autocrlf"], { encoding: "utf8" }).trim(), "false");
+  // Symulacja Git for Windows: globalne (~/.gitconfig) autocrlf=true nie przebija lokalnego false.
+  const home = join(base, "home");
+  mkdirSync(home);
+  writeFileSync(join(home, ".gitconfig"), "[core]\n\tautocrlf = true\n");
+  const env = { ...process.env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config") };
+  execFileSync("git", ["-C", ws, "fetch", "-q", src, sha], { env });
+  execFileSync("git", ["-C", ws, "checkout", "-q", sha], { env });
+  assert.equal(readFileSync(join(ws, "run.sh"), "utf8"), "#!/usr/bin/env bash\necho ok\n");
+});
+
+test("bootstrap: npm ci na Windowsie przez powłokę (npm.cmd), gdzie indziej bez", async () => {
+  const { npmCiCommand } = await import(join(ROOT, ".bench-kit", "bootstrap", "index.mjs"));
+  const win = npmCiCommand("win32");
+  assert.equal(win.shell, true);
+  assert.deepEqual(win.args, []);
+  assert.match(win.command, /^npm ci /);
+  const posix = npmCiCommand("linux");
+  assert.equal(posix.shell, false);
+  assert.equal(posix.command, "npm");
+  assert.deepEqual(posix.args, ["ci", "--no-audit", "--no-fund"]);
+});
+
 test("node 26: doctor, engines runnera i obraz prób mówią tę samą wersję", async () => {
   const { nodeCheck, MIN_NODE_MAJOR } = await command("doctor.ts");
   assert.equal(MIN_NODE_MAJOR, 26);
@@ -869,4 +919,291 @@ test("funds: dostępne = min(limit klucza, kredyty konta); odmowa poniżej proje
   // Tylko modele płacące kluczem OpenRouter uruchamiają kontrolę.
   assert.equal(usesOpenRouter(["openrouter/openai/gpt-6.1-sol"]), true);
   assert.equal(usesOpenRouter(["claude-code:claude-sonnet-5-5"]), false);
+});
+
+test("profiles: explicit auth, isolated credentials, stable identity and native subscriptions only", async () => {
+  const { BenchConfigSchema } = await import("../../.bench-kit/runner/src/schemas/config.ts");
+  const { resolveModel, trialEnvNames, checkIdentity } = await lib("harness.ts");
+  const model = "claude-code:claude-sonnet-4-5";
+  const config = { base_repos: [{ name: "test", url: "test" }], judge: { model: "openrouter/x/y" },
+    defaults: { models: ["key", "max"] }, model_profiles: { key: { model, auth: "api_key" }, max: { model, auth: "subscription" } } };
+  const valid = BenchConfigSchema.parse(config);
+  for (const bad of [{ model }, { model, auth: "api_key", token: "fake" },
+    { model: "codex:openrouter/openai/gpt", auth: "subscription" }, { model: "openai/gpt", auth: "subscription" },
+    { model: "max", auth: "api_key" }]) {
+    assert.equal(BenchConfigSchema.safeParse({ ...config, model_profiles: { bad } }).success, false);
+  }
+  const api = resolveModel("key", valid);
+  const max = resolveModel("max", valid);
+  assert.equal(api.identity.underlying, "anthropic/claude-sonnet-4.5");
+  assert.equal(api.identity.underlying, max.identity.underlying);
+  assert.throws(() => checkIdentity(api, { model: "key", identity: max.identity }));
+  const env = Object.fromEntries(["OPENAI_API_KEY", "CODEX_API_KEY", "OPENROUTER_API_KEY", "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_OAUTH_TOKEN", "OPENCODE_CONFIG_CONTENT", "OTHER_API_KEY"].map(name => [name, "fake-secret"]));
+  assert.deepEqual(trialEnvNames(api, env), ["ANTHROPIC_API_KEY"]);
+  assert.deepEqual(trialEnvNames(resolveModel("codex:gpt", valid), env), ["CODEX_API_KEY"]);
+  assert.deepEqual(trialEnvNames(resolveModel("openrouter/a/b", valid), env), ["OPENROUTER_API_KEY"]);
+  assert.throws(() => trialEnvNames(max, env), /subscription/);
+  assert.doesNotMatch(JSON.stringify(api), /fake-secret/);
+});
+
+test("profiles: mixed dry-run, no paid fallback, no reuse of an old profile", () => {
+  const root = planInstance();
+  const file = join(root, "bench.config.yaml");
+  writeFileSync(file, readFileSync(file, "utf8") + `
+  "codex:gpt": { input: 2, output: 10, cache_read: 0.1 }
+  "claude-code:sonnet": { input: 2, output: 10, cache_read: 0.1 }
+model_profiles:
+  plus: { model: "codex:gpt", auth: subscription }
+  key: { model: "codex:gpt", auth: api_key }
+  max: { model: "claude-code:sonnet", auth: subscription }
+`);
+  const opts = ["--root", root, "--max-cost", "1", "--trials", "1", "--models"];
+  const dry = benchCli(["run", "--dry-run", ...opts, "key,plus,max"]);
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.match(dry.stdout, /projekcja ~\$0.70/);
+  for (const args of [["attempt"], ["run"]]) {
+    const blocked = benchCli([...args, ...opts, "key,plus,max"]);
+    assert.equal(blocked.status, 1);
+    assert.match(blocked.stderr, /subscription/);
+  }
+  const cell = join(root, "results", "another-task", "key", "trial-1");
+  mkdirSync(cell, { recursive: true });
+  writeFileSync(join(cell, "result.json"), JSON.stringify({ model: "key", identity: { model: "codex:other", auth: "api_key" } }));
+  assert.match(benchCli(["run", "--dry-run", ...opts, "key"]).stderr, /nową nazwę profilu/);
+});
+
+test("billing: $1.20 equivalent, $1 cap, unknown legacy cost and live accounting", async () => {
+  const { billingFields, paid, paidTotal } = await lib("billing.ts");
+  const { budgetState } = await lib("queue.ts");
+  const { finalizeCost } = await lib("pricing.ts");
+  const { resolveModel } = await lib("harness.ts");
+  const spec = resolveModel("max", { model_profiles: { max: { model: "claude-code:sonnet", auth: "subscription" } } });
+  const usage = { cost_usd: 0, harness_cost_usd: 0, cost_source: "harness", tokens: { input: 100000, output: 100000 }, duration_s: 90 };
+  finalizeCost(usage, spec, { input: 2, output: 10, source: "config" });
+  assert.equal(usage.cost_usd, 1.2);
+  assert.equal(usage.harness_cost_usd, 0);
+  assert.equal(usage.duration_s, 90);
+  const api = { ...usage, ...billingFields(usage, "api_key") };
+  const sub = { ...usage, ...billingFields(usage, "subscription", "confirmed") };
+  assert.equal(paidTotal([api, sub]), 1.2);
+  assert.equal(paid({ cost_usd: 0, cost_source: null }), null);
+  assert.equal(paid({ cost_usd: 1.2, paid_usd: null }), null);
+  assert.equal(paid({ cost_usd: 1.2 }), 1.2);
+  for (const item of [api, sub]) {
+    const settled = budgetState([{ phase: "done", ...item, live: item }], 1);
+    assert.equal(settled.over, item === api);
+    assert.equal(settled.spent, item.paid_usd);
+    assert.equal(budgetState([{ phase: "running", live: item }], 1).over, item === api);
+  }
+});
+
+test("report and analysis keep paid spend separate from cost per pass", () => {
+  const root = planInstance();
+  const results = join(root, "results");
+  for (const [model, billing] of [["key", "api"], ["plus", "subscription"]]) {
+    const dir = join(results, "demo-hello-bench", model, "trial-1");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "result.json"), JSON.stringify({
+      model, trial: 1, task: "demo-hello-bench", billing, paid_usd: billing === "api" ? 1.2 : 0,
+      identity: { model: "codex:gpt", underlying: "openai/gpt", auth: billing === "api" ? "api_key" : billing },
+      scores: { static: 1, tests: 1, e2e: null, judge: 1 }, passed: true, total: 1,
+      tokens: { input: 100000, output: 100000 }, cost_usd: 1.2, cost_source: "config", duration_s: 90,
+      stamps: { template_version: "1", task_hash: "a".repeat(64), judge_model: "other", rubric_version: "1" },
+    }));
+  }
+  const result = benchCli(["report", "--run", results, "--root", root]);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(readFileSync(join(results, "report.json")));
+  assert.equal(report.total_paid_usd, 1.2);
+  assert.equal(report.total_cost_usd, 2.4);
+  const summary = JSON.parse(execFileSync(process.execPath, [join(ROOT, ".agents/skills/bench-analysis/summarize.mjs"), "--root", root]));
+  assert.equal(summary.total_paid_usd, 1.2);
+  assert.equal(summary.total_spend_usd, 2.4);
+  assert.deepEqual(summary.quality.models.map(m => [m.model, m.cost_per_pass_mean]), [["key", 1.2], ["plus", 1.2]]);
+  for (const row of summary.tasks[0].models) {
+    assert.equal(row.expected_cost_per_pass, 1.2);
+    assert.equal(row.mean_duration_s, 90);
+  }
+});
+
+test("quota: immutable archive, recovery after rename, two windows and an independent API job", async () => {
+  const { archiveInterruption, priorInterruptions, quotaWait, Interruption } = await lib("quota.ts");
+  const { budgetState } = await lib("queue.ts");
+  const { costSamples } = await command("attempt.ts");
+  const root = tempDir("bench-quota-");
+  const dir = join(root, "attempts", "task", "max", "trial-1");
+  const now = Date.UTC(2026, 11, 12);
+  const iso = hours => new Date(now + hours * 3600000).toISOString();
+  const quota = { account: "claude-code", execution: crypto.randomUUID(), reason: "quota_exhausted",
+    resets: [iso(1), iso(2)], paid_usd: 0.1, duration_s: 15 };
+  assert.equal(Interruption.safeParse({ ...quota, reason: "HTTP 429" }).success, false);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "attempt.json"), JSON.stringify({ model: "max", quota }));
+  writeFileSync(join(dir, "metrics.json"), JSON.stringify({ cost_usd: 0.5 }));
+  const target = archiveInterruption(dir, quota);
+  const job = { phase: "queued", account: "claude-code", interruptions: priorInterruptions(dir) };
+  const sibling = { phase: "queued", account: "claude-code" };
+  const key = { phase: "queued" };
+  const jobs = [job, sibling, key];
+  assert.equal(quotaWait(key, jobs, now), null);
+  assert.match(quotaWait(sibling, jobs, now + 3600000), /limit/);
+  assert.equal(quotaWait(sibling, jobs, now + 7200000), null);
+  job.phase = "running";
+  assert.match(quotaWait(sibling, jobs, now + 7200000), /zajęte/);
+  assert.equal(budgetState(jobs, 1).spent, 0.1);
+  assert.equal(job.interruptions[0].duration_s, 15);
+  mkdirSync(dir);
+  writeFileSync(join(dir, "attempt.json"), JSON.stringify({ model: "max" }));
+  writeFileSync(join(dir, "metrics.json"), JSON.stringify({ cost_usd: 1.2, paid_usd: 0 }));
+  assert.equal(archiveInterruption(dir, quota), target);
+  assert.deepEqual(costSamples(join(root, "attempts"), join(root, "results"), "task").map(s => s.cost), [1.2]);
+  job.interruptions[0].resets = [null];
+  assert.match(quotaWait(sibling, jobs, now + 7200000), /sprawdź/);
+});
+
+test("OpenCode keeps only the selected provider and rejects hidden routing for profiles", async () => {
+  const { trialOperatorConfig } = await lib("opencode-config.ts");
+  const { resolveModel } = await lib("harness.ts");
+  const raw = JSON.stringify({ provider: { custom: { options: { baseURL: "http://proxy" } }, other: { apiKey: "fake-secret" } } });
+  const selected = trialOperatorConfig(resolveModel("custom/model", {}), raw);
+  assert.match(selected, /proxy/);
+  assert.doesNotMatch(selected, /fake-secret/);
+  const named = resolveModel("key", { model_profiles: { key: { model: "custom/model", auth: "api_key" } } });
+  assert.throws(() => trialOperatorConfig(named, raw), /OPENCODE_CONFIG_CONTENT/);
+  assert.equal(trialOperatorConfig(resolveModel("codex:gpt", {}), raw), undefined);
+});
+
+test("profile projection uses paid history and checks the concrete model against the judge", () => {
+  const root = planInstance();
+  const file = join(root, "bench.config.yaml");
+  writeFileSync(file, readFileSync(file, "utf8") + `
+  "codex:gpt": { input: 2, output: 10 }
+model_profiles:
+  key: { model: "codex:gpt", auth: api_key }
+  plus: { model: "codex:gpt", auth: subscription }
+  same: { model: "claude-code:claude-opus-5-5", auth: subscription }
+`);
+  for (const [model, auth, paid_usd] of [["key", "api_key", 1.2], ["plus", "subscription", 0]]) {
+    const cell = join(root, "results/demo-hello-bench", model, "trial-1");
+    mkdirSync(cell, { recursive: true });
+    writeFileSync(join(cell, "result.json"), JSON.stringify({
+      model, identity: { model: "codex:gpt", auth }, cost_usd: 1.2, paid_usd, duration_s: 90,
+    }));
+  }
+  const opts = ["--root", root, "--max-cost", "1", "--trials", "1", "--models"];
+  assert.equal(benchCli(["run", "--dry-run", ...opts, "key"]).status, 3);
+  assert.equal(benchCli(["attempt", ...opts, "key"]).status, 3);
+  assert.equal(benchCli(["run", "--dry-run", ...opts, "plus"]).status, 0);
+  assert.match(benchCli(["run", "--dry-run", ...opts, "same"]).stderr, /model sędziego/);
+});
+
+test("auth alone cannot confirm coverage or turn unknown live spend into a free trial", async () => {
+  const { refreshProgress } = await lib("progress.ts");
+  const { resolveModel } = await lib("harness.ts");
+  const { budgetState } = await lib("queue.ts");
+  const dir = tempDir("bench-coverage-");
+  const model = "claude-code:claude-sonnet-4-5";
+  const config = { model_profiles: { sub: { model, auth: "subscription" } } };
+  writeFileSync(join(dir, "heartbeat.json"), JSON.stringify({
+    cost_usd: 1.2, cost_source: "harness", tokens: { input: 100000, output: 100000 }, elapsed_s: 90,
+  }));
+  const live = refreshProgress(dir, resolveModel("sub", config), null);
+  assert.equal(live.cost_usd, 1.2);
+  assert.equal(live.paid_usd, null);
+  assert.equal(live.paid_source, null);
+  assert.equal(budgetState([{ phase: "running", live }], 5).over, true);
+  assert.equal(budgetState([{ phase: "done", ...live }], 5).over, true);
+  assert.equal(budgetState([{ phase: "running", live }], null).over, false);
+  const api = refreshProgress(dir, resolveModel(model, config), null);
+  assert.equal(api.paid_usd, 1.2);
+  assert.equal(api.paid_source, "estimate");
+  assert.equal(budgetState([{ phase: "running", live: api }], 5).over, false);
+});
+
+test("plan records both identities and projects actual paid history separately from session price", () => {
+  const root = planInstance();
+  const file = join(root, "bench.config.yaml");
+  writeFileSync(file, readFileSync(file, "utf8") + `
+  "codex:gpt": { input: 2, output: 10 }
+model_profiles:
+  key: { model: "codex:gpt", auth: api_key }
+  sub: { model: "codex:gpt", auth: subscription }
+`);
+  for (const [model, auth, paid_usd] of [["key", "api_key", 0.8], ["sub", "subscription", 0]]) {
+    const cell = join(root, "results/demo-hello-bench", model, "trial-1");
+    mkdirSync(cell, { recursive: true });
+    writeFileSync(join(cell, "result.json"), JSON.stringify({
+      model, identity: { model: "codex:gpt", auth }, cost_usd: 1.2, paid_usd,
+    }));
+  }
+  const path = join(root, "plan.json");
+  const opts = ["--root", root, "--max-cost", "1", "--trials", "1", "--models", "key,sub"];
+  const planned = benchCli(["attempt", "--plan-out", path, ...opts]);
+  assert.equal(planned.status, 0, planned.stderr);
+  const plan = JSON.parse(readFileSync(path));
+  assert.equal(plan.projected_usd, 0.8);
+  assert.deepEqual(plan.jobs.map(j => [j.model, j.identity.auth, j.identity.underlying, j.comparable_usd, j.projected_usd]), [
+    ["key", "api_key", "openai/gpt", 1.2, 0.8],
+    ["sub", "subscription", "openai/gpt", 1.2, 0],
+  ]);
+  assert.equal(benchCli(["run", "--dry-run", ...opts]).status, 0);
+});
+
+test("host can finalize read-only Docker metrics without mutating the adapter file", { skip: process.platform === "win32" }, async () => {
+  const { linkSync } = await import("node:fs");
+  const { saveTrialMetrics } = await command("attempt.ts");
+  const { resolveModel } = await lib("harness.ts");
+  const dir = tempDir("bench-readonly-");
+  const path = join(dir, "metrics.json");
+  const original = join(dir, "adapter.json");
+  const metrics = { cost_usd: 1.2, cost_source: "harness", duration_s: 90 };
+  writeFileSync(path, JSON.stringify(metrics), { mode: 0o444 });
+  linkSync(path, original);
+  const spec = resolveModel("key", { model_profiles: { key: { model: "openrouter/a/b", auth: "api_key" } } });
+  saveTrialMetrics(path, metrics, spec, null);
+  const saved = JSON.parse(readFileSync(path));
+  assert.equal(saved.paid_usd, 1.2);
+  assert.equal(saved.duration_s, 90);
+  assert.equal(JSON.parse(readFileSync(original)).paid_usd, undefined);
+  assert.equal(readdirSync(dir).length, 2);
+});
+
+test("funds: profile IDs resolve before checking the provider share of a mixed plan", async () => {
+  const { openRouterProjection, fundsVerdict } = await lib("funds.ts");
+  const { resolveModel } = await lib("harness.ts");
+  const config = { model_profiles: {
+    routed: { model: "codex:openrouter/openai/gpt", auth: "api_key" },
+    direct: { model: "codex:gpt", auth: "api_key" },
+    sub: { model: "codex:gpt", auth: "subscription" },
+  } };
+  const job = (model, projected_usd) => ({ model, identity: resolveModel(model, config).identity, projected_usd });
+  const native = [job("direct", 10), job("sub", 0)];
+  assert.equal(openRouterProjection(native, null), null);
+  assert.equal(openRouterProjection(native, "anthropic/claude"), null);
+  assert.equal(openRouterProjection(native, "openrouter/google/judge"), 0);
+  const jobs = [...native, job("routed", 0.5), job("openrouter/a/b", 0.25)];
+  const share = openRouterProjection(jobs, null);
+  assert.equal(share, 0.75);
+  const funds = { available: 1, key_remaining: null, key_limit: null, account_remaining: 1, notes: [] };
+  assert.equal(fundsVerdict(funds, share).level, "ok");
+  assert.equal(fundsVerdict({ ...funds, available: 0.6 }, share).level, "refuse");
+  assert.equal(fundsVerdict({ ...funds, available: 0, account_remaining: 0 }, 0).level, "refuse");
+});
+
+test("resume checks profile identity before clearing the environment breaker", async () => {
+  const root = planInstance();
+  const { ensureRunDir, writeRun, readRun } = await lib("queue.ts");
+  const id = "r-20261212-120000-test";
+  ensureRunDir(root, id);
+  const model = "openrouter/openai/gpt-6.1-sol";
+  const run = { id, status: "paused", updated_at: "2020-01-01T00:00:00Z", host: "other",
+    breaker: { job: "failed", reason: "HTTP 402", kind: "attempt" },
+    jobs: [{ phase: "queued", model, identity: { model: "codex:other", auth: "api_key" } }],
+  };
+  writeRun(root, run);
+  const result = benchCli(["run", "resume", id, "--root", root]);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /nową nazwę profilu/);
+  assert.deepEqual(readRun(root, id), run);
 });

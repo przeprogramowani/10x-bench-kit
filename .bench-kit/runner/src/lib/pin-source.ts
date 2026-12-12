@@ -20,6 +20,19 @@ export function localPinClone(root: string, repo: string, commit: string): strin
   return has.status === 0 ? dir : null;
 }
 
+/**
+ * `git init` workspace'u, który trafi do kontenera (obraz zadania, stan
+ * startowy oceny). Lokalne `core.autocrlf=false` wygrywa z globalnym
+ * ustawieniem hosta: Git for Windows ma domyślnie `true`, więc checkout
+ * zapisywał pliki repo z CRLF, a w Linuksie kontenera skrypty z shebangiem
+ * padały na `bash\r`, git widział zmienione pliki, a patch.diff się zaśmiecał.
+ * Pliki trafiają tak, jak leżą w repo (jego własne .gitattributes działają).
+ */
+export function initWorkspace(workspace: string, what: string): void {
+  must("git", ["init", "-q", workspace], what);
+  must("git", ["-C", workspace, "config", "core.autocrlf", "false"], `${what}: core.autocrlf=false`);
+}
+
 /** Shallow fetch pina do zainicjowanego repo `workspace` — z lokalnego klonu, gdy go ma. */
 export function fetchPin(workspace: string, repoUrl: string, commit: string, localClone: string | null, what: string): void {
   if (localClone) {

@@ -36,7 +36,7 @@ and what does one acceptable result cost.** Same `results/` tree, a
 different question, and a different unit — not the median score but:
 
 ```
-expected cost per acceptable result = cost per attempt ÷ pass rate
+expected cost per acceptable result = mean API-equivalent cost per attempt ÷ pass rate
 ```
 
 That number folds reliability and price into one figure, because a
@@ -221,16 +221,29 @@ on how far the run got. Say plainly what is missing.
 
 Run `summarize.mjs` and read the JSON.
 
-**Per task × model:** trials and passes (by the result's gate, not the
-total), pass rate with a 95% Wilson interval, `pass_hat_k` (the chance
-that k runs in a row all pass, i.e. "can this run unattended"), mean
-and total cost, expected cost per acceptable result (null when any
-trial's cost is unknown), median total, duration, diff size, excluded
-attempts, and other-era trials left out. The `recommendation` block
-already applies rule 3: with `resolved: false` its `model_id` is only
-the leader by interval lower bound, not a verdict — report the tie
-(`tied_with`, `tie_note`) and the number of tasks it would take to
-resolve it; `cheapest_in_tie` is context, never the pick.
+**Per task × model** — keep separate rows for different profile IDs,
+even when the concrete model is identical. Use the result's saved
+`identity.model` and `identity.auth` to identify CLI, provider and route.
+Older API results use their original model ID. Never relabel a historical
+row using the current config. Dry-run projections supply no observations.
+
+Read passes from the gate, the Wilson interval, `pass_hat_k`, median total,
+diff size, exclusions and other-era counts. Apply rule 3. When
+`recommendation.resolved` is false, report the tie and how many tasks
+would resolve it. `cheapest_in_tie` is context only.
+
+- Compare API-equivalent `cost_usd` per pass after reliability and quality. With
+  no passes or any unknown cost, report `expected_cost_per_pass` as
+  unavailable. `cost_source: null` overrides a numeric zero placeholder.
+- Report `total_spend_usd` as the sum of known comparable costs and
+  `total_paid_usd` separately as incremental charges for measured results.
+  Preserve explicit nulls. Legacy API results use known cost when
+  `paid_usd` is absent. Label estimates. Fixed fees and judge charges are
+  separate. The summary excludes interrupted work. For a run's budget,
+  read `bench run status --json` on the measurement host.
+- `duration_s` measures agent session time. The existing summary field
+  `mean_duration_s` contains the median of those times. Exclude queue
+  waits and judging. Duration does not change the ranking rule.
 
 **Across tasks:**
 
