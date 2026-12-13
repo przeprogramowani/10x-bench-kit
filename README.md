@@ -92,12 +92,16 @@ Changing the judge or its mode starts a new comparison era.
 Run `bench run --models sonnet-sub,codex-sub` to check the selected jobs.
 The checkpoint verifies configuration, task evidence, engine, required keys,
 login volumes and positive OpenRouter funds when used, including the judge.
-It reports **NOT READY** with the blocker or **READY** with the missing
-attempts and any subscription usage. Check provider settings for overages.
+It reports **NOT READY** with every blocker found in one pass or **READY**
+with the missing attempts and any subscription usage. Check provider
+settings for overages.
 A volume alone cannot establish that the login is current or quota remains.
 
 Confirm at the terminal to start. In chat, the agent waits for approval
-and repeats the command with the displayed `--confirm <code>`. Changes to
+and repeats the command with the displayed `--confirm <code>`. For scripts,
+`bench run --json` prints one JSON object (`status`, `code`, `blockers`,
+attempts and tasks) and exits with 10 when READY and awaiting
+confirmation, 1 when NOT READY, or 3 when only OpenRouter funds block. Changes to
 the selected work invalidate the code. `bench attempt` and `bench evaluate`
 are direct execution commands and do not prompt.
 

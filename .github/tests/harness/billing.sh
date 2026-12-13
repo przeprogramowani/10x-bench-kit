@@ -2,7 +2,7 @@
 # No host credentials, state or external network. OAuth here means a fake bearer.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
-pin() { cat ".bench-kit/docker/$1.version"; }
+pin() { if [ "$1" = antigravity ]; then node -p 'require("./.bench-kit/docker/antigravity.pin.json").version'; else cat ".bench-kit/docker/$1.version"; fi; }
 image="bench-base:oc$(pin opencode)-cc$(pin claude-code)-cx$(pin codex)-ag$(pin antigravity)"
 for route in claude-key claude-oauth codex-key; do
   cases=(0 30000)

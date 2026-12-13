@@ -2,7 +2,7 @@ import { installAntigravity } from "./antigravity.ts";
 import { spawnSync } from "node:child_process";
 import { detectEngine, ensureKitImage, sh } from "./containers.ts";
 import { findInstanceRoot } from "./instance.ts";
-import { harnessVersion, subscriptionBlock, subscriptionJudge, type HarnessName, type ResolvedModel } from "./harness.ts";
+import { antigravityPin, harnessVersion, subscriptionBlock, subscriptionJudge, type HarnessName, type ResolvedModel } from "./harness.ts";
 
 const login = {
   "claude-code": ["claude", "auth", "login", "--claudeai"],
@@ -26,9 +26,9 @@ export async function loginCommand(args: string[]) {
     const image = ensureKitImage(engine, root);
     const command = [...login[harness]];
     if (harness === "antigravity") {
-      const pin = harnessVersion(root, harness);
+      const pin = antigravityPin(root);
       await installAntigravity(engine, image, volume(harness), pin);
-      command[0] = "/root/bin/agy-" + pin;
+      command[0] = "/root/bin/agy-" + pin.version;
     }
     console.log("Use subscription sign-in only. For agy, sign in with Google and exit without starting a task.");
     return spawnSync(engine, ["run", "--rm", "-it", "-v", volume(harness) + ":/root",
@@ -40,24 +40,42 @@ export async function loginCommand(args: string[]) {
 }
 
 export function checkSubscriptions(engine: string, specs: ResolvedModel[], root?: string) {
+  const blockers = subscriptionLoginBlockers(engine, specs, root);
+  if (blockers.length) throw new Error(blockers.join("\n"));
+}
+
+/** Every login problem of the selected CLIs, one per CLI, without stopping at the first. */
+export function subscriptionLoginBlockers(engine: string, specs: ResolvedModel[], root?: string): string[] {
   let image: string | undefined;
+  let imageError: unknown;
+  const blockers: string[] = [];
   const seen = new Set<string>();
   for (const spec of specs) {
     if (spec.identity.auth !== "subscription" || seen.has(spec.harness)) continue;
+    seen.add(spec.harness);
     const block = subscriptionBlock(spec);
-    if (block) throw new Error(block);
-    if (sh(engine, ["volume", "inspect", volume(spec.harness)], { timeout: 15000 }).status !== 0)
-      throw new Error(`Missing subscription login. Run bench login ${spec.harness}`);
+    if (block) { blockers.push(block); continue; }
+    if (sh(engine, ["volume", "inspect", volume(spec.harness)], { timeout: 15000 }).status !== 0) {
+      blockers.push(`Missing subscription login. Run bench login ${spec.harness}`);
+      continue;
+    }
     // A cancelled login also leaves a volume. Before confirmation check
     // that the selected CLI can stage its state without contacting a provider.
     if (root) {
-      image ??= ensureKitImage(engine, root);
+      try {
+        if (imageError) throw imageError;
+        image ??= ensureKitImage(engine, root);
+      } catch (error) {
+        imageError = error;
+        blockers.push(`Cannot check subscription login for ${spec.harness}: ${error instanceof Error ? error.message : String(error)}`);
+        continue;
+      }
       const probe = sh(engine, ["run", "--rm", "--network", "none", ...subscriptionArgs(spec),
         image, "bash", "/bench/subscription.sh", spec.harness], { timeout: 30000 });
-      if (probe.status !== 0) throw new Error(`Incomplete subscription login. Run bench login ${spec.harness}`);
+      if (probe.status !== 0) blockers.push(`Incomplete subscription login. Run bench login ${spec.harness}`);
     }
-    seen.add(spec.harness);
   }
+  return blockers;
 }
 
 export function subscriptionArgs(spec: ResolvedModel) {

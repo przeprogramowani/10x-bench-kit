@@ -72,8 +72,16 @@ Use defaults unless the user narrows the scope. Pass profile names
 unchanged. A change to the model or auth needs a fresh profile name.
 
 ```
-bench run [--tasks x,y] [--models a,b] [--trials n] [--parallel n] [--max-cost <usd>]
+bench run [--tasks x,y] [--models a,b] [--trials n] [--parallel n] [--max-cost <usd>] --json
 ```
+
+`--json` prints one object on stdout: `status` (`ready`, `not_ready`,
+`nothing_to_do`, `started`), `attempts`, `tasks`, `models`, `judge`,
+`blockers` (each `{kind, message}`) and, when ready, the confirmation
+`code`. Exit code 10 means READY and awaiting confirmation; 1 means
+NOT READY; 3 means the only blocker is OpenRouter funds. One pass reports
+every blocker (keys, logins, engine, funds, task proofs), so the user
+fixes them in one round.
 
 Show **NOT READY** with the reported blockers, or **READY** with the
 tasks, missing attempt count, model IDs, CLIs, auth and judge. Existing
@@ -87,7 +95,7 @@ A subscription judge uses a concrete native CLI ID and `judge.mode: subscription
 ### 3. Confirm and run
 
 Wait for the user's confirmation of this checkpoint. Then repeat the
-same command with the displayed `--confirm <code>`. If the selection
+same command with `--confirm <code>` (the `code` field). If the selection
 changes, show the new checkpoint and obtain confirmation again. Report
 the run id and return control to the user. The supervisor builds the images
 once, runs **one `bench attempt` process per attempt** (a crash, OOM

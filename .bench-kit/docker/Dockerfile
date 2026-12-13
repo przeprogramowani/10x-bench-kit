@@ -31,7 +31,7 @@ RUN npm install -g opencode-ai@${OPENCODE_VERSION} && npm cache clean --force
 RUN npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION} && npm cache clean --force
 RUN npm install -g @openai/codex@${CODEX_VERSION} && npm cache clean --force
 
-COPY antigravity.version /bench/
+COPY antigravity.pin.json /bench/
 
 # Izolacja historyczna: świeże, puste katalogi stanu per próba — każdy
 # harness startuje bez śladu jakiejkolwiek wcześniejszej sesji, a adapter

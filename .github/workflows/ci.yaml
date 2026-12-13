@@ -123,9 +123,12 @@ jobs:
         run: |
           args=(--root "$INSTANCE" --foreground --tasks demo-hello-bench --models ci-api --trials 1)
           bench=(npm run bench --prefix "$INSTANCE/.bench-kit/runner" --silent -- run)
-          "${bench[@]}" "${args[@]}" | tee "$RUNNER_TEMP/checkpoint.log"
-          code=$(sed -n 's/^Awaiting user confirmation.*--confirm \([0-9a-f]*\)$/\1/p' "$RUNNER_TEMP/checkpoint.log")
-          test -n "$code"
+          # Punkt kontrolny: --json daje jeden obiekt na stdout, kod 10 = READY, czeka na --confirm.
+          status=0
+          "${bench[@]}" "${args[@]}" --json > "$RUNNER_TEMP/checkpoint.json" || status=$?
+          cat "$RUNNER_TEMP/checkpoint.json"
+          [ "$status" -eq 10 ] || { echo "bench run: oczekiwano READY (kod 10), jest kod $status"; exit 1; }
+          code=$(jq -er 'select(.status == "ready") | .code' "$RUNNER_TEMP/checkpoint.json")
           "${bench[@]}" "${args[@]}" --confirm "$code"
           ATTEMPT=$(find "$INSTANCE/attempts" -name attempt.json -not -path '*/.runs/*' | head -1)
           [ -n "$ATTEMPT" ] || { echo "brak attempt.json — kontrakt zachowanej próby zerwany"; exit 1; }

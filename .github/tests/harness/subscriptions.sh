@@ -13,7 +13,7 @@ echo '{"claudeAiOauth":{}}' >/bench/login/.claude/.credentials.json
 case "$cli" in
   codex) bin=/usr/local/bin/codex ;;
   claude-code) bin=/usr/local/bin/claude ;;
-  antigravity) bin=/bench/login/bin/agy-$(cat /bench/antigravity.version) ;;
+  antigravity) bin=/bench/login/bin/agy-$(node -p 'require("/bench/antigravity.pin.json").version') ;;
 esac
 cat >/tmp/mock <<'MOCK'
 #!/bin/bash

@@ -5,7 +5,6 @@ import type { ResolvedModel } from "./harness.ts";
  * Kolejka biegu `bench run` — stan na dysku, jeden pisarz (supervisor).
  *
  * attempts/.runs/<id>/
- * ├── plan.json        # brakujące próby (`bench attempt --plan-out`)
  * ├── run.json         # stan biegu + zadań (job), przepisywany atomowo przez supervisora
  * ├── events.jsonl     # dziennik przejść faz (append-only)
  * ├── control.json     # polecenie dla supervisora (pause / resume / cancel) — pisze CLI

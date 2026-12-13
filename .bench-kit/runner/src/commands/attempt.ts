@@ -47,13 +47,11 @@ import { billingFields, paid } from "../lib/billing.ts";
  *   bench attempt [<zadanie> <model>]
  *                 [--tasks x,y] [--models a,b] [--trials n]
  *                 [--trial-index n] [--force] [--parallel n] [--smoke]
- *                 [--max-cost <usd>] [--out <dir>] [--plan-out <plik>] [--prepared]
+ *                 [--max-cost <usd>] [--out <dir>] [--prepared]
  *                 [--engine docker|podman] [--root <dir>]
  *
  * `--smoke` = sprawdzenie rur: 1 próba, tylko pierwszy model z listy.
  * `--trial-index n` = dokładnie próba nr n (chirurgiczny re-run z --force).
- * `--plan-out <plik>` = lista brakujących prób jako JSON, bez silnika
- *   i bez prób (wejście supervisora `bench run`).
  * `--prepared` = użyj istniejących obrazów (bazowego i zadania), zamiast
  *   je budować — supervisor `bench run` przygotowuje je raz na bieg.
  *
@@ -65,13 +63,14 @@ import { billingFields, paid } from "../lib/billing.ts";
  * zachowana z `stopped` i wyłączona z oceny.
  * Domyślny cel: attempts/ w korzeniu instancji (kanoniczne drzewo prób).
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { findInstanceRoot, listTaskNames, loadConfig, loadTask } from "../lib/instance.ts";
+import { basename, isAbsolute, join, relative, resolve } from "node:path";
+import { findInstanceRoot, loadConfig, loadTask } from "../lib/instance.ts";
 import { baseImageTag, detectEngine, engineMemoryBytes, ensureBaseImage, resourceLimitArgs, sh, shAsync, signalFromExit } from "../lib/containers.ts";
 import { hashTaskDir } from "../lib/era.ts";
-import { runningMarkerState, writeRunMarker } from "../lib/matrix.ts";
+import { writeRunMarker } from "../lib/matrix.ts";
+import { planMatrix, readRunningMarker } from "../lib/plan.ts";
 import { imageExists, prepareTaskImage, sanitize, type PreparedTask } from "../lib/prepare.ts";
 import {
   PROGRESS_INTERVAL_MS,
@@ -89,7 +88,7 @@ import {
   writeJsonAtomic,
   type StopRequest,
 } from "../lib/progress.ts";
-import { harnessVersion, resolveModel, checkIdentity, subscriptionBlock, trialEnvNames, underlyingModel, type ResolvedModel, type HarnessModel } from "../lib/harness.ts";
+import { harnessVersion, resolveModel, checkIdentity, subscriptionBlock, trialEnvNames, type ResolvedModel, type HarnessModel } from "../lib/harness.ts";
 import { opencodeConfigContent, trialOperatorConfig } from "../lib/opencode-config.ts";
 import {
   catalogLimits,
@@ -123,7 +122,6 @@ interface Options {
   smoke: boolean;
   maxCost: number | null;
   out: string | null;
-  planOut: string | null;
   prepared: boolean;
   engine: string | null;
 }
@@ -140,7 +138,6 @@ function parseArgs(args: string[]): Options | null {
     smoke: false,
     maxCost: null,
     out: null,
-    planOut: null,
     prepared: false,
     engine: null,
   };
@@ -158,7 +155,6 @@ function parseArgs(args: string[]): Options | null {
     else if (arg === "--smoke") opts.smoke = true;
     else if (arg === "--max-cost") opts.maxCost = Number(value());
     else if (arg === "--out") opts.out = resolve(value() ?? "");
-    else if (arg === "--plan-out") opts.planOut = resolve(value() ?? "");
     else if (arg === "--prepared") opts.prepared = true;
     else if (arg === "--engine") opts.engine = value() ?? null;
     else if (arg === "--root") opts.root = resolve(value() ?? "");
@@ -288,45 +284,6 @@ export function detectHarnessFailure(
 }
 
 
-/**
- * Stan prób komórki: `done` = zachowana (attempt.json), `running` =
- * w toku w INNYM procesie `bench attempt` (running.json bez attempt.json,
- * marker nieprzeterminowany). Marker w toku pozwala uruchamiać kilka
- * niezależnych `bench attempt` na tej samej instancji (per model, w tle,
- * na drugiej maszynie ze wspólnym drzewem) bez kolizji o trial-<n>.
- */
-function existingTrials(cellDir: string): Map<number, "done" | "running"> {
-  const found = new Map<number, "done" | "running">();
-  if (!statSync(cellDir, { throwIfNoEntry: false })?.isDirectory()) return found;
-  for (const name of readdirSync(cellDir)) {
-    const match = name.match(/^trial-(\d+)$/);
-    if (!match) continue;
-    const dir = join(cellDir, name);
-    if (existsSync(join(dir, "attempt.json"))) found.set(Number(match[1]), "done");
-    else if (readRunningMarker(dir) === "running") found.set(Number(match[1]), "running");
-  }
-  return found;
-}
-
-/**
- * Marker próby w toku: running.json w katalogu próby, zapisywany PRZED
- * startem kontenera i usuwany po zapisie attempt.json. Przeterminowany
- * (started_at + timeout_s + zapas) = proces zginął bez sprzątania —
- * katalog jest odkładany do trial-<n>.aborted-<stempel>/ przy następnym
- * zajęciu numeru (artefakty częściowe zostają; opłacona praca nie ginie).
- * Marker z tej maszyny, którego proces (pid) nie żyje, też jest
- * przeterminowany — reguła wspólna z bench status (lib/matrix.ts).
- */
-function readRunningMarker(trialDir: string): "running" | "stale" | null {
-  const path = join(trialDir, "running.json");
-  if (!existsSync(path)) return null;
-  try {
-    return runningMarkerState(JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>);
-  } catch {
-    return "stale";
-  }
-}
-
 /** ENOSPC albo EDQUOT (limit tmpfs per użytkownik; Node zgłasza go jako "Unknown system error -122"). */
 export function isDiskFull(err: unknown): boolean {
   const e = err as NodeJS.ErrnoException | null;
@@ -388,17 +345,6 @@ export function nextStepLine(root: string, produced: string[], smoke: boolean, j
   return "następny krok: bench evaluate (ocena zachowanych prób → results/)";
 }
 
-/** Plan biegu dla supervisora `bench run` (--plan-out). */
-export interface PlanOut {
-  jobs: Array<{ task: string; model: string; identity: ResolvedModel["identity"]; trial: number; timeout_s: number; memory_mb: number | null }>;
-  budget_usd: number | null;
-}
-
-function writePlanOut(path: string, plan: PlanOut): void {
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, JSON.stringify(plan, null, 2) + "\n");
-}
-
 /** Istniejący obraz zadania (--prepared) — start-sha czytany z obrazu; null = trzeba zbudować. */
 function existingTaskImage(engine: string, name: string, task: Task): PreparedTask | null {
   const image = `bench-task-${sanitize(name)}:latest`;
@@ -417,7 +363,7 @@ export async function attemptCommand(args: string[]): Promise<number> {
       [
         "usage: bench attempt [<zadanie> <model>] [--tasks x,y] [--models a,b]",
         "                     [--trials n | --trial-index n] [--force] [--parallel n]",
-        "                     [--smoke] [--max-cost <usd>] [--out <dir>] [--plan-out <plik>] [--prepared]",
+        "                     [--smoke] [--max-cost <usd>] [--out <dir>] [--prepared]",
         "                     [--engine docker|podman] [--root <dir>]",
       ].join("\n"),
     );
@@ -442,84 +388,19 @@ export async function attemptCommand(args: string[]): Promise<number> {
       // Podpowiedź tylko, gdy model wziął się z defaults.models — jawne --models już wskazało.
       console.log(`smoke: 1 próba × ${models[0]}${opts.models ? "" : " (tani model wskaż przez --models)"}`);
     }
-    const allTasks = listTaskNames(root);
-    const taskNames = opts.tasks ?? allTasks;
-    for (const name of taskNames) {
-      if (!allTasks.includes(name)) throw new Error(`nieznane zadanie: ${name}`);
-    }
-    if (taskNames.length === 0) throw new Error("brak zadań do uruchomienia");
-
     const outDir = opts.out ?? join(root, "attempts");
-    const resultsDir = join(root, "results");
     mkdirSync(outDir, { recursive: true });
-
-    const selected = models.map(id => resolveModel(id, config));
-    if (new Set(models.map(id => sanitize(id).toLowerCase())).size !== models.length)
-      throw new Error("Kolizja katalogów modeli — wybierz różne nazwy profili");
-    for (const spec of selected) {
-      if ([".", ".."].includes(sanitize(spec.id)) || (config.model_profiles && !/[:/]/.test(spec.identity.model)))
-        throw new Error(`${spec.id}: nieznany profil modelu`);
-      if (spec.identity.underlying && spec.identity.underlying === underlyingModel(config.judge.model))
-        throw new Error(`${spec.id}: model sędziego jest taki sam jak oceniany`);
-      if (opts.prepared && process.env.BENCH_EXPECTED_MODEL) checkIdentity(spec, JSON.parse(process.env.BENCH_EXPECTED_MODEL));
-      for (const base of [outDir, resultsDir]) {
-        if (!existsSync(base)) continue;
-        for (const task of readdirSync(base)) {
-          const dir = join(base, task, sanitize(spec.id));
-          if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory()) continue;
-          for (const trial of readdirSync(dir).filter(t => /^trial-\d+/.test(t))) {
-            for (const file of ["attempt.json", "running.json", "result.json"]) {
-              const saved = readJsonFile<{ model?: string }>(join(dir, trial, file));
-              if (saved?.model) checkIdentity(spec, saved);
-            }
-          }
-        }
-      }
+    if (opts.prepared && process.env.BENCH_EXPECTED_MODEL) {
+      const expected = JSON.parse(process.env.BENCH_EXPECTED_MODEL);
+      for (const id of models) checkIdentity(resolveModel(id, config), expected);
     }
 
-    // --- plan macierzy: top-up braków, nie re-run opłaconych prób ---
-    interface PlannedCell {
-      task: string;
-      model: string;
-      numbers: number[];
-      skipped: number;
-      running: number;
-    }
-    const plan: PlannedCell[] = [];
-    for (const task of taskNames) {
-      for (const model of models) {
-        const cellDir = join(outDir, task, sanitize(model));
-        const existing = existingTrials(cellDir);
-        let numbers: number[];
-        if (opts.trialIndex !== null) {
-          const state = existing.get(opts.trialIndex);
-          if (state === "running") {
-            throw new Error(`${task} × ${model}: próba trial-${opts.trialIndex} jest W TOKU w innym procesie bench attempt (running.json) — poczekaj albo sprawdź \`bench status\``);
-          }
-          if (state === "done" && !opts.force) {
-            throw new Error(
-              `${task} × ${model}: próba trial-${opts.trialIndex} już istnieje — ` +
-                "zachowane próby nie są nadpisywane; --force odkłada starą do trial-N.superseded-* i wykonuje nową",
-            );
-          }
-          numbers = [opts.trialIndex];
-        } else {
-          // Próby w toku nigdy nie są dublowane — także przy --force.
-          numbers = Array.from({ length: trials }, (_, i) => i + 1).filter((n) => existing.get(n) !== "running" && (opts.force || !existing.has(n)));
-        }
-        const inRange = [...existing.entries()].filter(([n]) => n <= trials);
-        plan.push({
-          task,
-          model,
-          numbers,
-          skipped: opts.force ? 0 : inRange.filter(([, s]) => s === "done").length,
-          running: inRange.filter(([, s]) => s === "running").length,
-        });
-      }
-    }
-    const totalPlanned = plan.reduce((acc, c) => acc + c.numbers.length, 0);
-    const totalSkipped = plan.reduce((acc, c) => acc + c.skipped, 0);
-    const totalRunning = plan.reduce((acc, c) => acc + c.running, 0);
+    // --- plan macierzy: top-up braków, nie re-run opłaconych prób (lib/plan.ts) ---
+    const matrix = planMatrix(root, config, {
+      tasks: opts.tasks, models, trials, trialIndex: opts.trialIndex, force: opts.force, outDir,
+    });
+    const { taskNames, cells: plan } = matrix;
+    const { planned: totalPlanned, skipped: totalSkipped, running: totalRunning } = matrix;
     if (totalSkipped > 0) {
       console.log(`plan:   ${totalSkipped} zachowanych prób już na dysku — doganiam tylko braki (--force wymusza re-run)`);
     }
@@ -528,7 +409,6 @@ export async function attemptCommand(args: string[]): Promise<number> {
     }
     if (totalPlanned === 0) {
       console.log("bench attempt: wszystkie zaplanowane próby już zachowane lub w toku — nic do zrobienia");
-      if (opts.planOut) writePlanOut(opts.planOut, { jobs: [], budget_usd: opts.maxCost ?? config.defaults.max_cost_usd ?? null });
       return 0;
     }
 
@@ -545,22 +425,6 @@ export async function attemptCommand(args: string[]): Promise<number> {
       harnessSpecs.set(model, spec);
     }
     const budget = opts.maxCost ?? config.defaults.max_cost_usd ?? null;
-    if (opts.planOut) {
-      const jobs = plan.flatMap((cell) => {
-        const task = loadTask(root, cell.task);
-        return cell.numbers.map((trial) => ({
-          task: cell.task,
-          model: cell.model,
-          identity: harnessSpecs.get(cell.model)!.identity,
-          trial,
-          timeout_s: task.timeout_s,
-          memory_mb: task.memory_mb ?? config.resources.memory_mb ?? null,
-        }));
-      });
-      writePlanOut(opts.planOut, { jobs, budget_usd: budget });
-      return 0;
-    }
-
     const engine = detectEngine(opts.engine);
     checkSubscriptions(engine, [...harnessSpecs.values()]);
     // Catalog prices convert observed usage to comparable cost after execution.

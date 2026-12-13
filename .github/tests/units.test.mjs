@@ -4,7 +4,7 @@
 // (wymaga `npm ci --prefix .bench-kit/runner` — zod/yaml).
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
@@ -455,7 +455,6 @@ test("bench run: stan biegu na dysku — control.json, linia podsumowania, lista
   const run = {
     id, created_at: "", updated_at: "", host: "h", pid: 1, status: "running", stop_reason: null,
     options: { tasks: null, models: null, trials: null, parallel: 2, eval_parallel: 1, evaluate: true, budget_usd: 5, engine: null },
-    projection: { projected_usd: 1, projection_unknown: 0, estimated_trials: 0 },
     spent_usd: 0.5, live_usd: 0.25,
     jobs: [job("running"), job("queued"), job("done", { result: { passed: true } }), job("done", { result: { passed: false } }), job("failed")],
   };
@@ -742,13 +741,15 @@ const benchCli = (args, env = {}) => {
   }
 };
 
+const runDirs = (root) => existsSync(join(root, "attempts/.runs")) ? readdirSync(join(root, "attempts/.runs")).filter(n => n.startsWith("r-")) : [];
+
 test("checkpoint rejects missing keys without estimating spend or creating a run", () => {
   const root = planInstance();
-  const check = benchCli(["run", "--max-cost", "0.01", "--root", root]);
+  const check = benchCli(["run", "--max-cost", "0.01", "--root", root, "--engine", "/usr/bin/false"]);
   assert.equal(check.status, 1);
   assert.match(check.stderr, /NOT READY.*OPENROUTER_API_KEY/);
   assert.doesNotMatch(check.stdout, /projekcja|TOKEN_PRIOR|wystartował w tle/);
-  assert.deepEqual(readdirSync(join(root, "attempts/.runs")).filter(n => n.startsWith("r-")), []);
+  assert.deepEqual(runDirs(root), []);
 });
 
 test("doctor: końce linii — CRLF w trial.sh to BRAK, autocrlf bez .gitattributes to WARN", async () => {
@@ -879,7 +880,7 @@ model_profiles:
   key: { model: "codex:gpt", auth: api_key }
   max: { model: "claude-code:sonnet", auth: subscription }
 `);
-  const opts = ["--root", root, "--max-cost", "1", "--trials", "1", "--models"];
+  const opts = ["--root", root, "--max-cost", "1", "--trials", "1", "--engine", "/usr/bin/false", "--models"];
   const check = benchCli(["run", ...opts, "key,plus,max"]);
   assert.equal(check.status, 1);
   assert.match(check.stderr, /NOT READY.*OPENROUTER_API_KEY/s);
@@ -1007,7 +1008,7 @@ model_profiles:
       model, identity: { model: "codex:gpt", auth }, cost_usd: 1.2, paid_usd, duration_s: 90,
     }));
   }
-  const opts = ["--root", root, "--max-cost", "1", "--trials", "1", "--models"];
+  const opts = ["--root", root, "--max-cost", "1", "--trials", "1", "--engine", "/usr/bin/false", "--models"];
   assert.match(benchCli(["run", ...opts, "key"]).stderr, /NOT READY/);
   assert.match(benchCli(["run", ...opts, "plus"]).stderr, /NOT READY/);
   assert.match(benchCli(["run", ...opts, "same"]).stderr, /model sędziego/);
@@ -1036,7 +1037,9 @@ test("auth alone cannot confirm coverage or turn unknown live spend into a free 
   assert.equal(budgetState([{ phase: "running", live: api }], 5).over, false);
 });
 
-test("pending jobs keep identities and omit cost forecasts", () => {
+test("pending jobs keep identities and omit cost forecasts", async () => {
+  const { planRun } = await lib("plan.ts");
+  const { loadConfig } = await lib("instance.ts");
   const root = planInstance();
   const file = join(root, "bench.config.yaml");
   writeFileSync(file, readFileSync(file, "utf8") + `
@@ -1052,16 +1055,43 @@ model_profiles:
       model, identity: { model: "codex:gpt", auth }, cost_usd: 1.2, paid_usd,
     }));
   }
-  const path = join(root, "plan.json");
-  const opts = ["--root", root, "--max-cost", "1", "--trials", "1", "--models", "key,sub"];
-  const planned = benchCli(["attempt", "--plan-out", path, ...opts]);
-  assert.equal(planned.status, 0, planned.stderr);
-  const plan = JSON.parse(readFileSync(path));
+  const plan = planRun(root, loadConfig(root), { tasks: null, models: ["key", "sub"], trials: 1, maxCost: 1 });
   assert.ok(!("projected_usd" in plan));
+  assert.equal(plan.budget_usd, 1);
   assert.deepEqual(plan.jobs.map(j => [j.model, j.identity.auth, j.identity.underlying]), [
     ["key", "api_key", "openai/gpt"], ["sub", "subscription", "openai/gpt"],
   ]);
+  assert.deepEqual(plan.jobs.map(j => [j.task, j.trial, j.timeout_s]), [["demo-hello-bench", 1, 300], ["demo-hello-bench", 1, 300]]);
+  const opts = ["--root", root, "--max-cost", "1", "--trials", "1", "--models", "key,sub", "--engine", "/usr/bin/false"];
   assert.match(benchCli(["run", ...opts]).stderr, /NOT READY/);
+  // Planowanie to funkcja biblioteki — dawna flaga podprocesu nie istnieje.
+  assert.equal(benchCli(["attempt", "--plan-out", join(root, "plan.json"), ...opts.slice(0, -2)]).status, 2);
+});
+
+test("planRun: top-up skips preserved and running trials, keeps errors for the checkpoint", async () => {
+  const { planRun } = await lib("plan.ts");
+  const { loadConfig } = await lib("instance.ts");
+  const root = planInstance();
+  const config = loadConfig(root);
+  const model = "openrouter/openai/gpt-6.1-sol";
+  const cell = join(root, "attempts/demo-hello-bench/openrouter-openai-gpt-6.1-sol");
+  mkdirSync(join(cell, "trial-1"), { recursive: true });
+  writeFileSync(join(cell, "trial-1/attempt.json"), JSON.stringify({ model }));
+  mkdirSync(join(cell, "trial-2"), { recursive: true });
+  writeFileSync(join(cell, "trial-2/running.json"), JSON.stringify({ host: "elsewhere", pid: 1, started_at: new Date().toISOString(), timeout_s: 300 }));
+  const plan = planRun(root, config, { tasks: ["demo-hello-bench"], models: [model], trials: 3, maxCost: null });
+  assert.deepEqual(plan.jobs.map(j => j.trial), [3]);
+  assert.equal(plan.skipped, 1);
+  assert.equal(plan.running, 1);
+  assert.equal(plan.budget_usd, config.defaults.max_cost_usd ?? null);
+  assert.deepEqual(planRun(root, config, { tasks: null, models: [model], trials: 1, maxCost: 2 }).jobs, []);
+  assert.throws(() => planRun(root, config, { tasks: ["nope"], models: [model], trials: 1, maxCost: null }), /nieznane zadanie: nope/);
+  const run = benchCli(["run", "--root", root, "--tasks", "nope", "--models", model, "--json"]);
+  assert.equal(run.status, 1);
+  assert.deepEqual(JSON.parse(run.stdout).blockers, [{ kind: "plan", message: "nieznane zadanie: nope" }]);
+  const done = benchCli(["run", "--root", root, "--models", model, "--trials", "1", "--json"]);
+  assert.equal(done.status, 0, done.stderr);
+  assert.equal(JSON.parse(done.stdout).status, "nothing_to_do");
 });
 
 test("host can finalize read-only Docker metrics without mutating the adapter file", { skip: process.platform === "win32" }, async () => {
@@ -1283,16 +1313,70 @@ test("READY waits for confirmation and rejects a changed task", { skip: process.
     pricing: { sub: { input: 2, output: 10 } },
   }));
   mkdirSync(join(root, ".bench-kit/docker"));
-  for (const cli of ["opencode", "codex", "claude-code", "antigravity"])
+  for (const cli of ["opencode", "codex", "claude-code"])
     writeFileSync(join(root, ".bench-kit/docker", cli + ".version"), "1");
+  writeFileSync(join(root, ".bench-kit/docker/antigravity.pin.json"), JSON.stringify({ version: "1", build: "1", sha512: { arm64: "a", x64: "b" } }));
   const args = ["run", "--root", root, "--engine", "/usr/bin/true"];
   const ready = benchCli(args);
-  assert.equal(ready.status, 0, ready.stderr + ready.stdout);
+  assert.equal(ready.status, 10, ready.stderr + ready.stdout);
   assert.match(ready.stdout, /READY — 1 attempt/);
   assert.match(ready.stdout, /will use subscription quota/);
   assert.doesNotMatch(ready.stdout, /\$|projection/);
   const code = ready.stdout.match(/--confirm (\w+)/)[1];
+  // --json: stdout to wyłącznie obiekt wyniku, ten sam kod potwierdzenia, kod wyjścia 10.
+  const json = benchCli([...args, "--json"]);
+  assert.equal(json.status, 10, json.stderr);
+  const result = JSON.parse(json.stdout);
+  assert.equal(result.status, "ready");
+  assert.equal(result.code, code);
+  assert.equal(result.attempts, 1);
+  assert.deepEqual(result.tasks, ["demo-hello-bench"]);
+  assert.deepEqual(result.models, [{ id: "sub", model: "codex:gpt", auth: "subscription" }]);
+  assert.deepEqual(result.judge, { model: "antigravity:gemini-4-neon", mode: "subscription" });
+  assert.equal(result.subscription, true);
+  assert.deepEqual(result.blockers, []);
+  assert.match(json.stderr, /READY — 1 attempt/);
   writeFileSync(join(task, "prompt.md"), "changed");
   assert.match(benchCli([...args, "--confirm", code]).stderr, /Confirmation does not match/);
-  assert.deepEqual(readdirSync(join(root, "attempts/.runs")).filter(n => n.startsWith("r-")), []);
+  const mismatch = benchCli([...args, "--confirm", code, "--json"]);
+  assert.equal(mismatch.status, 1);
+  assert.deepEqual(JSON.parse(mismatch.stdout).blockers.map(b => b.kind), ["confirm"]);
+  assert.deepEqual(runDirs(root), []);
+});
+
+test("checkpoint reports keys, logins and task proofs in one pass", { skip: process.platform === "win32" }, () => {
+  const root = planInstance();
+  writeFileSync(join(root, "bench.config.yaml"), JSON.stringify({
+    base_repos: [{ name: "local", url: join(root, "missing-repo") }],
+    judge: { mode: "api", model: "openrouter/anthropic/claude-opus-5.5" },
+    defaults: { models: ["key", "plus"], trials: 1 },
+    model_profiles: { key: { model: "openrouter/openai/gpt-6.1-sol", auth: "api_key" }, plus: { model: "codex:gpt", auth: "subscription" } },
+    pricing: { "codex:gpt": { input: 2, output: 10 } },
+  }));
+  // Silnik-atrapa: odpowiada na `info`, a każdą inną komendę (wolumen loginu, kontenery dowodu) odrzuca.
+  const engine = join(root, "fake-engine");
+  writeFileSync(engine, '#!/bin/sh\n[ "$1" = info ] && exit 0\nexit 1\n', { mode: 0o755 });
+  const check = benchCli(["run", "--root", root, "--engine", engine, "--json"]);
+  assert.equal(check.status, 1, check.stderr);
+  const result = JSON.parse(check.stdout);
+  assert.equal(result.status, "not_ready");
+  const kinds = new Set(result.blockers.map(b => b.kind));
+  assert.deepEqual([...kinds].sort(), ["key", "login", "proof"]);
+  // Jeden brakujący klucz to jedna blokada, choć potrzebuje go i próba, i sędzia; bez klucza nie pytamy o saldo.
+  assert.equal(result.blockers.filter(b => b.kind === "key").length, 1);
+  assert.ok(result.blockers.some(b => b.message === "Missing subscription login. Run bench login codex"));
+  assert.equal(result.funds, null);
+  assert.match(check.stderr, /NOT READY — Missing OPENROUTER_API_KEY\nMissing subscription login/);
+  assert.deepEqual(runDirs(root), []);
+  // Bez silnika loginy i dowody nie mają czym się sprawdzić — zgłaszamy sam silnik obok klucza.
+  const noEngine = JSON.parse(benchCli(["run", "--root", root, "--engine", "/usr/bin/false", "--json"]).stdout);
+  assert.deepEqual(noEngine.blockers.map(b => b.kind), ["key", "engine"]);
+});
+
+test("checkpoint exit codes: funds-only NOT READY keeps 3, ready awaits with 10", async () => {
+  const { notReadyExit, EXIT_AWAITING_CONFIRMATION } = await command("run.ts");
+  assert.equal(EXIT_AWAITING_CONFIRMATION, 10);
+  assert.equal(notReadyExit([{ kind: "funds", message: "brak środków" }]), 3);
+  assert.equal(notReadyExit([{ kind: "funds", message: "x" }, { kind: "key", message: "y" }]), 1);
+  assert.equal(notReadyExit([{ kind: "proof", message: "x" }]), 1);
 });

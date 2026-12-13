@@ -110,9 +110,22 @@ export function underlyingModel(id: string): string | null {
   return cliModel.includes("/") ? slug(cliModel) : null;
 }
 
-/** Pin wersji CLI harnessu (`.bench-kit/docker/<harness>.version`). */
+/** Pin wersji CLI harnessu (`.bench-kit/docker/<harness>.version`; Antigravity: `antigravity.pin.json`). */
 export function harnessVersion(root: string, harness: HarnessName): string {
+  if (harness === "antigravity") return antigravityPin(root).version;
   return readFileSync(join(root, ".bench-kit", "docker", `${harness}.version`), "utf8").trim();
+}
+
+export type AntigravityPin = { version: string; build: string; sha512: { arm64: string; x64: string } };
+
+/** Jedyne źródło pinu Antigravity CLI: wersja, numer buildu i sumy sha512 instalatora. */
+export function antigravityPin(root: string): AntigravityPin {
+  const file = join(root, ".bench-kit", "docker", "antigravity.pin.json");
+  const pin = JSON.parse(readFileSync(file, "utf8"));
+  const text = (value: unknown) => typeof value === "string" && value.length > 0;
+  if (!text(pin?.version) || !text(pin?.build) || !text(pin?.sha512?.arm64) || !text(pin?.sha512?.x64))
+    throw new Error(file + " needs version, build and sha512.arm64/x64");
+  return pin;
 }
 
 type Profiles = Pick<BenchConfig, "model_profiles">;

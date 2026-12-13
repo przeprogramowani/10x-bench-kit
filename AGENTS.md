@@ -70,8 +70,11 @@ procedury (pliki obok SKILL.md) dopiero, gdy są potrzebne:
   Wykorzystują osobny login w kontenerze przez `bench login <cli>`.
   Nie kopiuj sesji hosta, nie przełączaj na API. Używaj zaufanych repozytoriów,
   bo procesy próby mają dostęp do loginu. Powiedz, że bieg zużyje limit konta.
-- **Start** — `bench run` sprawdza gotowość. Pokaż blokady albo zakres READY.
-  Dopiero po potwierdzeniu użytkownika ponów polecenie z `--confirm <kod>`.
+- **Start** — `bench run` sprawdza gotowość i w jednym przejściu zgłasza
+  wszystkie blokady. Pokaż blokady albo zakres READY (`--json`: obiekt
+  z `status`, `code`, `blockers`; kod wyjścia 10 = READY, czeka na
+  potwierdzenie). Dopiero po potwierdzeniu użytkownika ponów polecenie
+  z `--confirm <kod>`.
 - **Budżet całego biegu** — bez prognozy kosztu. `defaults.max_cost_usd`
   ogranicza znane wydatki na próby w trakcie biegu. Nieznane dopłaty
   subskrypcji pozostają poza limitem.
@@ -139,7 +142,9 @@ procedury (pliki obok SKILL.md) dopiero, gdy są potrzebne:
   `chore(release): X.Y.Z — …` i tag `vX.Y.Z`. W repo template'u wydawaj
   **wyłącznie skryptem** `.github/scripts/release.mjs <wersja> "<opis>"`
   — robi walidację i wszystkie kroki atomowo; spójność
-  VERSION↔CHANGELOG pilnuje też CI.
+  VERSION↔CHANGELOG pilnuje też CI. Skrypt wymaga zielonego płatnego
+  e2e na bieżącym HEAD mastera (`gh workflow run ci.yaml --ref master
+  -f paid_e2e=true`).
 
 ## Lokalne klony rep bazowych — `.repos/<nazwa>/`
 
