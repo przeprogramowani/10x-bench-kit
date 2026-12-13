@@ -54,19 +54,19 @@ For each of Claude Code, Codex and Antigravity:
 1. `bench login <cli>` — does sign-in complete in a container with no browser?
 2. Judge command line: pipe "Reply with the word OK" into `judge.sh <cli> <model>` in a container with the login mounted. An answer proves the login works without a terminal and that the judge flags exist.
 3. Attempt command line: run the CLI with the flags from `trial.sh` and the prompt "Create hello.txt containing the word hi" in an empty git directory. The file proves the agent can edit; the output shows whether the usage fields match what the metrics adapter reads.
-4. Repeat check 2 after the access token has expired (usually about an hour, or on the next day).
 
-The full path through `bench run` with a real task is already covered by the mocked end-to-end run. The first real benchmark run then exercises it for real, with the breaker in place.
+**Expired logins are handled by asking the user to sign in again.** A trial mounts the login volume read-only and copies the credentials, so a refreshed token is not saved and a stored login can stop working. We do not build a token write-back. Instead:
 
-Check 4 is the one most likely to fail. A trial mounts the login volume read-only and copies the credentials into a private home, so a refreshed token is thrown away when the container exits. If a provider replaces the refresh token on each use, the stored login stops working after the first refresh. I don't know which of the three do this, so it has to be measured.
+- Before a run, the checkpoint reports NOT READY with `Run bench login <cli>` when the login is missing or incomplete (already implemented).
+- During a run (to build in step 3; the runner does not recognise a rejected login today), an authentication failure counts as an environment failure: the breaker pauses the run, the status names the CLI and says `bench login <cli>`, then `bench run resume <id>`. No attempt is lost and no failed attempt is scored against the model.
 
-Also record what each CLI prints when the quota runs out, and feed that to `lib/quota.ts`. Its handling exists for Codex and Claude Code; Antigravity's signal is a guess.
+While running checks 2 and 3, record what each CLI prints for a rejected login and for an exhausted quota, so the runner can tell the two apart. Quota handling in `lib/quota.ts` exists for Codex and Claude Code; Antigravity's signal is a guess.
 
-**Exit:** a short findings note per CLI. If check 4 fails for a provider, step 3 adds a write-back of refreshed credentials to the login volume, taken under a lock (subscription jobs already run one at a time per account).
+**Exit:** a short findings note per CLI, including the exact auth-failure and quota messages.
 
 ## Step 3 — Fix findings and tighten the checkpoint
 
-Apply whatever step 2 found. Independently of that, four changes to the checkpoint:
+Apply whatever step 2 found, including the re-login message for a rejected login during a run. Independently of that, four changes to the checkpoint:
 
 - **Machine-readable result.** Without a terminal, `bench run` prints "Awaiting user confirmation" and exits 0, the same code as a started run or "nothing to do". CI reads the confirmation code with `sed` from that sentence. Add a dedicated exit code for "ready, awaiting confirmation" and a `--json` output carrying the code and the blockers.
 - **All blockers at once.** Key and login blockers are collected, but funds, a missing login volume and a failed `validate --assert` each stop at the first failure. Report every blocker in one pass, so the user fixes them in one round.
