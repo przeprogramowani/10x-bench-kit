@@ -35,7 +35,7 @@ import { requiredKeysFor, subscriptionJudge, resolveModel, checkIdentity, subscr
  *   0  bieg wystartował (w tle) albo nic do zrobienia,
  *   1  NOT READY (blokady) albo błąd,
  *   2  złe argumenty,
- *   3  NOT READY, a jedyną blokadą są środki OpenRouter,
+ *   3  NOT READY, a wśród blokad są środki OpenRouter,
  *   10 READY — czeka na potwierdzenie: ponów z `--confirm <kod>`.
  *
  * Supervisor (lib/queue.ts — stan w attempts/.runs/<id>/):
@@ -134,7 +134,7 @@ const USAGE = [
   "usage: bench run [--tasks x,y] [--models a,b] [--trials n] [--parallel n] [--eval-parallel n]",
   "                 [--max-cost <usd>] [--no-evaluate] [--no-breaker] [--no-funds-check] [--foreground] [--confirm <code>]",
   "                 [--json] [--engine docker|podman] [--root <dir>]",
-  "         exit: 0 started or nothing to do, 1 not ready, 3 not ready: funds only, 10 ready: awaiting --confirm <code>",
+  "         exit: 0 started or nothing to do, 1 not ready, 3 not ready: funds among the blockers, 10 ready: awaiting --confirm <code>",
   "       bench run status [<id>] [--json] [--watch [--interval <s>]] [--root <dir>]",
   "       bench run list [--root <dir>]",
   "       bench run pause|resume|cancel [<id>] [--root <dir>]",
@@ -217,7 +217,7 @@ export async function runCommand(args: string[]): Promise<number> {
 
 /** Kod wyjścia: macierz gotowa, czeka na potwierdzenie (`--confirm <kod>`). */
 export const EXIT_AWAITING_CONFIRMATION = 10;
-/** Kod wyjścia: NOT READY, a jedyną blokadą są środki OpenRouter. */
+/** Kod wyjścia: NOT READY, a wśród blokad są środki OpenRouter. */
 export const EXIT_NO_FUNDS = 3;
 
 export type BlockerKind = "plan" | "key" | "login" | "engine" | "funds" | "proof" | "confirm";
@@ -244,9 +244,13 @@ export function emptyCheckpoint(): CheckpointResult {
     subscription: false, funds: null, warnings: [], blockers: [], code: null, run_id: null };
 }
 
-/** NOT READY: kod 3, gdy jedyną przyczyną są środki (wołający na tym polegają), inaczej 1. */
+/**
+ * NOT READY: kod 3, gdy wśród blokad są środki — także obok innych blokad
+ * (wołający polegają na "3 = środki"; pełną listę niesie --json, blockers[].kind).
+ * Inaczej 1.
+ */
 export function notReadyExit(blockers: Blocker[]): number {
-  return blockers.length > 0 && blockers.every(b => b.kind === "funds") ? EXIT_NO_FUNDS : 1;
+  return blockers.some(b => b.kind === "funds") ? EXIT_NO_FUNDS : 1;
 }
 
 function printCheckpoint(result: CheckpointResult): void {

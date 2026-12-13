@@ -103,7 +103,7 @@ Confirm at the terminal to start. In chat, the agent waits for approval
 and repeats the command with the displayed `--confirm <code>`. For scripts,
 `bench run --json` prints one JSON object (`status`, `code`, `blockers`,
 attempts and tasks) and exits with 10 when READY and awaiting
-confirmation, 1 when NOT READY, or 3 when only OpenRouter funds block. Changes to
+confirmation, 1 when NOT READY, or 3 when OpenRouter funds are among the blockers. Changes to
 the selected work invalidate the code. `bench attempt` and `bench evaluate`
 are direct execution commands and do not prompt.
 

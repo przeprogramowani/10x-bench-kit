@@ -85,6 +85,8 @@ procedury (pliki obok SKILL.md) dopiero, gdy są potrzebne:
 - **Środki OpenRouter** — przed startem sprawdź przez runner limit
   klucza i kredyty konta. Kod 3 może też oznaczać brak środków na
   próby rozliczane przez OpenRouter lub wyczerpanie środków sędziego.
+  `bench run` zwraca 3, gdy wśród blokad są środki — także obok innych
+  blokad (pełna lista: `--json`, `blockers[].kind`).
   Nie omijaj tej kontroli bez decyzji użytkownika.
 - **Porównania** — zachowaj kolejność z bench-analysis. Najpierw
   wiarygodność wyniku, potem jakość zaliczonych prób i koszt API (`cost_usd`) na

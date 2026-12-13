@@ -66,6 +66,31 @@ interface CheckResult {
   fix?: string;
 }
 
+/**
+ * Rozwiązywanie nazw Z WNĘTRZA kontenera. Host może mieć sprawny DNS,
+ * a maszyna silnika nie (wbudowany resolver colimy/limy potrafi milczeć,
+ * np. obok VPN-a z własnym DNS) — wtedy padają budowy obrazów (apt, npm),
+ * pobieranie obrazów i każde wywołanie modelu z próby, a objawem jest
+ * dopiero nieczytelny błąd budowy. null = obraz próbny nie ma `getent`,
+ * nie ma czym sprawdzić.
+ */
+export function dnsCheck(engine: string, image: string, host = "registry.npmjs.org"): CheckResult | null {
+  const probe = sh(engine, ["run", "--rm", image, "getent", "hosts", host], { timeout: 60_000 });
+  if (probe.status === 0) return { name: "DNS w kontenerze", status: "OK", detail: `${host} rozwiązuje się z kontenera` };
+  // 125–127: silnik nie uruchomił polecenia (brak getent w obrazie) — to nie werdykt o DNS.
+  if (probe.status === null || probe.status >= 125) return null;
+  const context = process.env.DOCKER_HOST ? undefined : sh("docker", ["context", "show"], { timeout: 5_000 }).stdout;
+  const profile = engine === "docker" ? colimaProfile(process.env.DOCKER_HOST, context) : null;
+  return {
+    name: "DNS w kontenerze",
+    status: "BRAK",
+    detail: `kontener nie rozwiązuje nazwy ${host} — budowa obrazów i wywołania modeli z prób padną`,
+    fix: profile
+      ? `colima: ustaw \`dns: [1.1.1.1, 8.8.8.8]\` w ~/.colima/${profile}/colima.yaml i zrestartuj (\`colima restart${profile === "default" ? "" : ` --profile ${profile}`}\`) — obrazy i loginy zostają`
+      : `sprawdź DNS maszyny silnika: \`${engine} run --rm ${image} getent hosts ${host}\` (Docker Desktop: Settings → Docker Engine → "dns"; podman machine: /etc/resolv.conf maszyny)`,
+  };
+}
+
 export async function doctorCommand(args: string[]): Promise<number> {
   const opts = parseArgs(args);
   if (!opts) {
@@ -118,6 +143,10 @@ export async function doctorCommand(args: string[]): Promise<number> {
       } else {
         checks.push({ name: "start kontenera", status: "OK", detail: `próbny kontener (${probeImage.slice(0, 40)})` });
         checks.push(tmpMountCheck(alive, probeImage, tmpdir()));
+        if (!opts.offline) {
+          const dns = dnsCheck(alive, probeImage);
+          if (dns) checks.push(dns);
+        }
       }
     }
   }

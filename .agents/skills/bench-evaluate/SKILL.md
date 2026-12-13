@@ -79,7 +79,7 @@ bench run [--tasks x,y] [--models a,b] [--trials n] [--parallel n] [--max-cost <
 `nothing_to_do`, `started`), `attempts`, `tasks`, `models`, `judge`,
 `blockers` (each `{kind, message}`) and, when ready, the confirmation
 `code`. Exit code 10 means READY and awaiting confirmation; 1 means
-NOT READY; 3 means the only blocker is OpenRouter funds. One pass reports
+NOT READY; 3 means OpenRouter funds are among the blockers (read `blockers[].kind` from `--json` for the full list). One pass reports
 every blocker (keys, logins, engine, funds, task proofs), so the user
 fixes them in one round.
 

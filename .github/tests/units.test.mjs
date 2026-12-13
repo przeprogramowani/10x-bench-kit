@@ -1379,7 +1379,8 @@ test("checkpoint exit codes: funds-only NOT READY keeps 3, ready awaits with 10"
   const { notReadyExit, EXIT_AWAITING_CONFIRMATION } = await command("run.ts");
   assert.equal(EXIT_AWAITING_CONFIRMATION, 10);
   assert.equal(notReadyExit([{ kind: "funds", message: "brak środków" }]), 3);
-  assert.equal(notReadyExit([{ kind: "funds", message: "x" }, { kind: "key", message: "y" }]), 1);
+  assert.equal(notReadyExit([{ kind: "funds", message: "x" }, { kind: "key", message: "y" }]), 3);
+  assert.equal(notReadyExit([]), 1);
   assert.equal(notReadyExit([{ kind: "proof", message: "x" }]), 1);
 });
 
@@ -1426,4 +1427,18 @@ test("image tags: a CLI pin changes only that CLI, never the base, task or guard
   assert.equal(baseImageTag(root), env);
 
   assert.equal(attemptImageTag("bench-task-fix-login:latest", "claude-code"), "bench-attempt-fix-login-claude-code:latest");
+});
+
+test("doctor: DNS is checked from inside a container", async () => {
+  const { dnsCheck } = await command("doctor.ts");
+  assert.equal(dnsCheck("/usr/bin/true", "image").status, "OK");
+  const broken = dnsCheck("/usr/bin/false", "image", "example.org");
+  assert.equal(broken.status, "BRAK");
+  assert.match(broken.detail, /example\.org/);
+  assert.ok(broken.fix);
+  // The engine could not run getent at all (exit 127): no verdict about DNS.
+  const dir = mkdtempSync(join(tmpdir(), "bench-dns-"));
+  const engine = join(dir, "engine");
+  writeFileSync(engine, "#!/bin/sh\nexit 127\n", { mode: 0o755 });
+  assert.equal(dnsCheck(engine, "image"), null);
 });
