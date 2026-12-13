@@ -103,7 +103,7 @@ Design decisions:
 
 - **A CLI is one directory.** Each CLI image installs into `/opt/bench/cli/<name>`. The attempt image is the task image plus one `COPY --from` layer, so dependencies install once per task, not once per task and CLI.
 - **CLIs use the base Node by absolute path.** A task can put its own toolchain first in `PATH` (`prepare.ts` does this), and an agent CLI must not start on the project's Node version.
-- **Guards run on `bench-task`.** Guard results are stamped with the image ID and go stale when it changes. Today a CLI bump rebuilds the shared image and makes every guard result stale. After the split it will not.
+- **Guards run on `bench-task`.** Saved guard output (`checks.json`) is stamped with the image ID and is reused only while that ID is unchanged. Before the split a CLI bump changed the shared image, so guards had to run again on the next verdict fold. After the split it does not. This stamp is not part of the evaluation era: `bench status` never showed results as stale because of an image.
 - **Login and judge use the CLI image directly.** The judge gets the prompt on stdin and an empty working directory, with no repository and no attempt workspace.
 - **The Antigravity binary moves out of the login volume.** The host downloads the archive and verifies its checksum, as it does now, and the CLI image copies it in. The login volume then holds credentials only, and a version bump no longer breaks the login check.
 - **Same image for API key and subscription.** Credentials arrive only at run time.
@@ -134,7 +134,7 @@ One open question for the spike: Docker could not resolve Google's download host
 - The scoring gate and the era stamps do not change. Changelog notes for existing instances:
   - `--dry-run` is removed;
   - `judge.mode: subscription` is a new evaluation path, so switching to it starts a new era;
-  - the base image ID changes, so existing guard results show as stale once and need a re-evaluation (no new attempts); after that, a CLI pin bump no longer makes guard results stale;
+  - existing results stay fresh: an image change is not part of the evaluation era. Checked on 2026-12-13 with this branch's runner on a real instance (27 results, kit 0.42.0): `bench status` reported every evaluated attempt as fresh. The only effect is that guards run again, once, the next time a verdict is folded into an attempt whose task image was rebuilt;
   - anyone who already ran `bench login antigravity` does not need to log in again: credentials are untouched, and an old `bin/agy-*` file in the volume is simply unused.
 - Rollback is a revert of the release commit. Saved attempts, results and login volumes are not touched by any step here.
 

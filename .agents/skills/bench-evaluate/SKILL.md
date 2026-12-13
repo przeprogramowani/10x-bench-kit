@@ -157,9 +157,7 @@ in `results/<task>/<model>/trial-N/`. An evaluation error stays with
 that attempt. Once the cause is fixed, run
 `bench evaluate --attempt <dir>` for it. A bare `bench evaluate` is
 for re-evaluation: it re-judges every preserved attempt, e.g. after a
-rubric bump (rule 4), or when `bench status` shows guard results as
-stale because the task or base image was rebuilt (an agent CLI pin bump
-does not do that: guards run on the CLI-free task image). Pass is a gate: every guard with weight > 0
+rubric bump (rule 4). Pass is a gate: every guard with weight > 0
 green **and** the judge ≥ `pass_threshold`.
 
 On a task's first run, read 2–3 `patch.diff`s against their verdicts.

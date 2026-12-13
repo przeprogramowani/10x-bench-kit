@@ -86,7 +86,7 @@ export function dnsCheck(engine: string, image: string, host = "registry.npmjs.o
     status: "BRAK",
     detail: `kontener nie rozwiązuje nazwy ${host} — budowa obrazów i wywołania modeli z prób padną`,
     fix: profile
-      ? `colima: ustaw \`dns: [1.1.1.1, 8.8.8.8]\` w ~/.colima/${profile}/colima.yaml i zrestartuj (\`colima restart${profile === "default" ? "" : ` --profile ${profile}`}\`) — obrazy i loginy zostają`
+      ? `colima: wbudowany resolver maszyny nie odpowiada — ustaw w ~/.colima/${profile}/colima.yaml \`docker: { dns: [1.1.1.1, 8.8.8.8] }\` (kontenery i budowy pytają publiczny DNS wprost) i zrestartuj (\`colima restart${profile === "default" ? "" : ` --profile ${profile}`}\`) — obrazy i loginy zostają`
       : `sprawdź DNS maszyny silnika: \`${engine} run --rm ${image} getent hosts ${host}\` (Docker Desktop: Settings → Docker Engine → "dns"; podman machine: /etc/resolv.conf maszyny)`,
   };
 }
