@@ -6,19 +6,6 @@ porównywalności wyników — dashboard nie miesza wyników sprzed i po takim
 release. Zmiany łamiące schemat `task.yaml` lub `bench.config.yaml` zawsze
 są `[scoring-breaking]` i wymagają noty migracyjnej.
 
-## 0.45.1 — 2026-12-13
-
-**`bench doctor` rozpoznaje colimę.** Neutralny — bez zmian scoringu,
-stempli ery i formatu prób.
-
-- Gdy silnik nie odpowiada, a docker wskazuje na colimę (socket
-  `~/.colima/<profil>/` w `DOCKER_HOST` albo kontekst `colima[-<profil>]`),
-  doctor i runner podpowiadają `colima start --profile <profil>` zamiast
-  Docker Desktop / `podman machine start`. Colima w PATH bez wskazania
-  dockera dostaje ogólne `colima start`.
-- Za mała pamięć VM colimy: podpowiedź `colima stop && colima start
-  --memory <GiB>` z zapasem ponad `resources.memory_mb`.
-
 ## 0.45.0 — 2026-12-12
 
 **Wiarygodność pomiaru przed uruchomieniem i podczas analizy.**
