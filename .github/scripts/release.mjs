@@ -20,7 +20,9 @@
 // wymaga, by job `e2e` zakończył się `success` (nie `skipped`) na
 // BIEŻĄCYM HEAD. Commit release'u tworzy ten skrypt, więc płatny bieg
 // z konieczności dotyczy jego rodzica: commit release'u to HEAD + wpis
-// w CHANGELOG.md + bump VERSION. Dlatego drzewo robocze musi być
+// w CHANGELOG.md + bump VERSION. Gdy bump i wpis CHANGELOG weszły już
+// przez PR (czyste drzewo, VERSION == wersja), skrypt niczego nie
+// commituje: po bramce taguje HEAD mastera i wypycha tag. Dlatego drzewo robocze musi być
 // czyste poza CHANGELOG.md i .bench-kit/VERSION — inaczej wydalibyśmy
 // kod, którego płatny bieg nie widział. (Wpisu CHANGELOG nie da się
 // zacommitować przed biegiem: job `check` pilnuje VERSION == CHANGELOG,
@@ -161,7 +163,14 @@ function main(argv) {
   writeFileSync(join(root, ".bench-kit", "VERSION"), `${version}\n`);
 
   git("add", "-A");
-  if (!git("status", "--porcelain")) fail("brak zmian do wydania (working tree czyste i VERSION już aktualne?)");
+  if (!git("status", "--porcelain")) {
+    // Bump i wpis CHANGELOG weszły już przez PR (HEAD mastera ma tę wersję):
+    // nie ma czego commitować — tagujemy HEAD, który przeszedł bramkę powyżej.
+    git("tag", `v${version}`);
+    git("push", "origin", `v${version}`);
+    console.log(`release: ${version} wydane — tag v${version} na ${head.slice(0, 12)} (bump wszedł przez PR), wypchnięty.`);
+    return;
+  }
 
   const trailers = [
     skipPaidE2e ? `Paid-e2e: skipped (${SKIP_FLAG})` : null,
