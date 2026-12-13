@@ -96,9 +96,11 @@ A subscription judge uses a concrete native CLI ID and `judge.mode: subscription
 
 Wait for the user's confirmation of this checkpoint. Then repeat the
 same command with `--confirm <code>` (the `code` field). If the selection
-changes, show the new checkpoint and obtain confirmation again. Report
+or a CLI pin of the selected models or judge changes, the code changes:
+show the new checkpoint and obtain confirmation again. Report
 the run id and return control to the user. The supervisor builds the images
-once, runs **one `bench attempt` process per attempt** (a crash, OOM
+once (each task image, plus one image per agent CLI the run uses and
+one attempt image per task and CLI), runs **one `bench attempt` process per attempt** (a crash, OOM
 or hang ends that attempt, never the matrix), admits attempts by free
 engine memory, and evaluates each preserved attempt right after it.
 
@@ -155,7 +157,9 @@ in `results/<task>/<model>/trial-N/`. An evaluation error stays with
 that attempt. Once the cause is fixed, run
 `bench evaluate --attempt <dir>` for it. A bare `bench evaluate` is
 for re-evaluation: it re-judges every preserved attempt, e.g. after a
-rubric bump (rule 4). Pass is a gate: every guard with weight > 0
+rubric bump (rule 4), or when `bench status` shows guard results as
+stale because the task or base image was rebuilt (an agent CLI pin bump
+does not do that: guards run on the CLI-free task image). Pass is a gate: every guard with weight > 0
 green **and** the judge ≥ `pass_threshold`.
 
 On a task's first run, read 2–3 `patch.diff`s against their verdicts.

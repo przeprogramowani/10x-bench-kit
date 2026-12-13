@@ -1,7 +1,6 @@
 # Plan: subscription CLIs, launch checkpoint and per-CLI images
 
-**Status** — Proposal, 2026-12-13. Replaces `DOCKER_IMAGE_PLAN.md`, which covered only the images.
-Branch `feat/antigravity-subscription`, 44 files changed, nothing committed.
+**Status** — In progress, as of 2026-12-13. Steps 1, 3 and 4 are implemented on branch `feat/antigravity-subscription` (all committed). Step 2 and the auth-failure handling during a run are open. Replaces `DOCKER_IMAGE_PLAN.md`, which covered only the images.
 
 ## What we are shipping
 
@@ -13,18 +12,26 @@ All three go out as one release (0.46.0). Antigravity has no users yet, so fixin
 
 ## Where we are
 
-Goals 1 and 2 are implemented in the working tree. Goal 3 is not started.
+Goals 1, 2 and 3 are implemented on the branch:
 
-Checked today on the working tree: typecheck is clean and all 88 unit tests pass.
-Reported by the Codex session and not re-run: six offline container checks (attempt and judge for each CLI) and one mocked end-to-end run.
+- **Step 1** — committed, including both cleanups (the run fixture without `projection`, and one Antigravity pin file `antigravity.pin.json` with version, build and both checksums).
+- **Step 3** — committed, except the part that depends on step 2. `bench run --json` reports the checkpoint as one object and exits 10 for "ready, awaiting confirmation"; every blocker (keys, logins, engine, funds, task proofs) is reported in one pass; planning is a library function and `--plan-out` is gone; the release script requires a green paid end-to-end run on the commit being tagged, while pull requests stay offline.
+- **Step 4** — committed. Checked offline: the six subscription checks on the CLI-free base image, real Claude Code and Codex against the mock provider from their own images, and a mocked `bench run` with two CLIs on one task (same start commit, guards on the CLI-free task image, attempt image = task image plus one CLI layer). `bench-base:<hash>` holds OS, Node, Git and the trial and evaluation scripts, no CLI. Each CLI is `bench-cli-<name>:<version>-<hash>`, installed into `/opt/bench/cli/<name>` with `shim/<bin>` on `PATH`. Task images have no CLI and guards run on them; attempts run on `bench-attempt-<task>-<cli>` (task image plus one `COPY --from`). Only the CLIs a run needs are built. Login and the subscription judge run on the CLI image. The Antigravity archive is downloaded and checksum-verified on the host and copied into its CLI image, so the login volume holds credentials only. `attempt.json` gains `harness.image_id`, and the confirmation code covers the CLI pins of the selected models and judge. Docs are updated for the new layout.
 
-**Nothing has touched a real provider.** Every subscription test uses a mock binary that accepts any command line containing the model name. That means these are still unproven:
+The spike for step 4 confirmed the one assumption the layout depends on: every CLI runs from its own prefix after being copied into another image. OpenCode and Claude Code are native binaries; Codex is a Node launcher, hence the shim that starts it on the base image's Node by absolute path.
 
-- that each CLI can complete its login inside a container;
-- that the `agy` flags in `trial.sh` and `judge.sh` exist in the pinned 1.5.30 binary;
-- that `agy` output has the `result` and `usage` fields the metrics adapter reads;
-- that the judge flags (`claude --tools ""`, `codex --disable shell_tool`) really leave the judge without tools;
-- how each provider signals an exhausted quota.
+The open DNS question is answered. On the development machine the Colima VM's built-in resolver (192.168.5.3) timed out for every hostname while a public resolver worked, so it was never specific to Google's host. It is a machine issue, not a kit issue; the kit no longer downloads anything inside a container for Antigravity anyway.
+
+Still open:
+
+- **Step 2** — real-provider logins. **Nothing has touched a real provider.** Every subscription test uses a mock binary that accepts any command line containing the model name. That means these are still unproven:
+  - that each CLI can complete its login inside a container;
+  - that the `agy` flags in `trial.sh` and `judge.sh` exist in the pinned binary;
+  - that `agy` output has the `result` and `usage` fields the metrics adapter reads;
+  - that the judge flags (`claude --tools ""`, `codex --disable shell_tool`) really leave the judge without tools;
+  - how each provider signals an exhausted quota.
+- **Auth failure during a run** (part of step 3) — the runner still does not recognise a rejected login mid-run. It depends on the auth-failure messages step 2 records.
+- The step 4 acceptance checks that need real providers ("the step 2 real-provider checks pass again on the new images").
 
 ## The order, and why
 
@@ -110,7 +117,7 @@ Work, in order:
 4. Wire `attempt`, `run`, `evaluate`, `assert`, `validate`, `shell`, `doctor` and `login` to the new resolver (all eight call `ensureBaseImage` or `ensureKitImage` today).
 5. Record the CLI version and image ID in each attempt, and include the CLI pins in the confirmation code.
 
-One open question for the spike: Docker could not resolve Google's download host during the Codex session, while the host machine could, and npm installs inside Docker worked. Find the cause before relying on any in-container download.
+One open question for the spike: Docker could not resolve Google's download host during the Codex session, while the host machine could, and npm installs inside Docker worked. Find the cause before relying on any in-container download. *Answered: the Colima VM's built-in resolver on the dev machine; see "Where we are".*
 
 **Acceptance:**
 
@@ -123,11 +130,12 @@ One open question for the spike: Docker could not resolve Google's download host
 
 ## Step 5 — Release
 
-- Version 0.46.0, through `.github/scripts/release.mjs`. Skills, `AGENTS.md` and `README.md` are already updated for the checkpoint, and need one more pass for the image layout.
+- Version 0.46.0, through `.github/scripts/release.mjs`. Skills, `AGENTS.md` and `README.md` are updated for the checkpoint and for the image layout.
 - The scoring gate and the era stamps do not change. Changelog notes for existing instances:
   - `--dry-run` is removed;
   - `judge.mode: subscription` is a new evaluation path, so switching to it starts a new era;
-  - the base image ID changes, so existing guard results show as stale once and need a re-evaluation (no new attempts).
+  - the base image ID changes, so existing guard results show as stale once and need a re-evaluation (no new attempts); after that, a CLI pin bump no longer makes guard results stale;
+  - anyone who already ran `bench login antigravity` does not need to log in again: credentials are untouched, and an old `bin/agy-*` file in the volume is simply unused.
 - Rollback is a revert of the release commit. Saved attempts, results and login volumes are not touched by any step here.
 
 ## Not in this plan
@@ -138,6 +146,4 @@ One open question for the spike: Docker could not resolve Google's download host
 
 ## What I need from you
 
-- Go-ahead to commit step 1 on the branch.
 - A time for the three logins in step 2, and consent to spend a small amount of quota on each account.
-- A decision on the CI recommendation in step 3.

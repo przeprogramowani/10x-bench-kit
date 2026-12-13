@@ -14,24 +14,14 @@
 
 FROM node:26-bookworm-slim
 
-# Harnessy prób — pinowane wersje (pliki <harness>.version obok; runner
-# podaje je jako build-argi i wpisuje do tagu obrazu). Osobna warstwa per
-# CLI: bump jednego pinu przebudowuje tylko jego warstwę.
-ARG OPENCODE_VERSION
-ARG CLAUDE_CODE_VERSION
-ARG CODEX_VERSION
-RUN test -n "$OPENCODE_VERSION" && test -n "$CLAUDE_CODE_VERSION" && test -n "$CODEX_VERSION" \
-    || (echo "OPENCODE_VERSION, CLAUDE_CODE_VERSION, CODEX_VERSION build-args are required (see *.version)" && exit 1)
-
+# Agent CLIs are NOT in this image. Each one is its own image built on
+# this one (cli.Dockerfile, cli-antigravity.Dockerfile) and installs into
+# /opt/bench/cli/<name>; an attempt image is a task image plus that one
+# directory (lib/containers.ts). Guards and task images therefore do not
+# change when a CLI pin is bumped.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git ca-certificates \
     && rm -rf /var/lib/apt/lists/*
-
-RUN npm install -g opencode-ai@${OPENCODE_VERSION} && npm cache clean --force
-RUN npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION} && npm cache clean --force
-RUN npm install -g @openai/codex@${CODEX_VERSION} && npm cache clean --force
-
-COPY antigravity.pin.json /bench/
 
 # Izolacja historyczna: świeże, puste katalogi stanu per próba — każdy
 # harness startuje bez śladu jakiejkolwiek wcześniejszej sesji, a adapter

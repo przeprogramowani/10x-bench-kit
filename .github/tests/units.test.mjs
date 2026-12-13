@@ -1316,6 +1316,8 @@ test("READY waits for confirmation and rejects a changed task", { skip: process.
   for (const cli of ["opencode", "codex", "claude-code"])
     writeFileSync(join(root, ".bench-kit/docker", cli + ".version"), "1");
   writeFileSync(join(root, ".bench-kit/docker/antigravity.pin.json"), JSON.stringify({ version: "1", build: "1", sha512: { arm64: "a", x64: "b" } }));
+  for (const file of ["Dockerfile", "cli.Dockerfile", "cli-antigravity.Dockerfile"])
+    writeFileSync(join(root, ".bench-kit/docker", file), "FROM scratch\n");
   const args = ["run", "--root", root, "--engine", "/usr/bin/true"];
   const ready = benchCli(args);
   assert.equal(ready.status, 10, ready.stderr + ready.stdout);
@@ -1379,4 +1381,49 @@ test("checkpoint exit codes: funds-only NOT READY keeps 3, ready awaits with 10"
   assert.equal(notReadyExit([{ kind: "funds", message: "brak środków" }]), 3);
   assert.equal(notReadyExit([{ kind: "funds", message: "x" }, { kind: "key", message: "y" }]), 1);
   assert.equal(notReadyExit([{ kind: "proof", message: "x" }]), 1);
+});
+
+test("image tags: a CLI pin changes only that CLI, never the base, task or guard image", async () => {
+  const { baseImageTag, cliImageTag, attemptImageTag } = await lib("containers.ts");
+  const root = mkdtempSync(join(tmpdir(), "bench-image-tags-"));
+  const docker = join(root, ".bench-kit/docker");
+  mkdirSync(docker, { recursive: true });
+  for (const file of ["Dockerfile", "cli.Dockerfile", "cli-antigravity.Dockerfile", "trial.sh"])
+    writeFileSync(join(docker, file), "# " + file + "\n");
+  for (const cli of ["opencode", "codex", "claude-code"]) writeFileSync(join(docker, cli + ".version"), "1.0.0\n");
+  const pin = { version: "1.0.0", build: "1", sha512: { arm64: "a", x64: "b" } };
+  writeFileSync(join(docker, "antigravity.pin.json"), JSON.stringify(pin));
+  const clis = ["opencode", "claude-code", "codex", "antigravity"];
+  const tags = () => ({ base: baseImageTag(root), ...Object.fromEntries(clis.map((c) => [c, cliImageTag(root, c)])) });
+  const before = tags();
+  assert.match(before.base, /^bench-base:[0-9a-f]{12}$/);
+  assert.match(before.codex, /^bench-cli-codex:1\.0\.0-[0-9a-f]{12}$/);
+
+  // Bump one npm CLI: only its tag moves.
+  writeFileSync(join(docker, "codex.version"), "1.1.0\n");
+  const bumped = tags();
+  assert.match(bumped.codex, /^bench-cli-codex:1\.1\.0-/);
+  assert.deepEqual({ ...bumped, codex: null }, { ...before, codex: null });
+
+  // Antigravity: a new build or checksum under the same version is a new image.
+  writeFileSync(join(docker, "antigravity.pin.json"), JSON.stringify({ ...pin, build: "2" }));
+  const rebuilt = tags();
+  assert.notEqual(rebuilt.antigravity, bumped.antigravity);
+  assert.deepEqual({ ...rebuilt, antigravity: null }, { ...bumped, antigravity: null });
+
+  // A base script change moves the base and, with it, every CLI built on it.
+  writeFileSync(join(docker, "trial.sh"), "# changed\n");
+  const rebased = tags();
+  assert.notEqual(rebased.base, rebuilt.base);
+  for (const cli of clis) assert.notEqual(rebased[cli], rebuilt[cli]);
+
+  // environment/ derives from the base and still carries no CLI pin.
+  mkdirSync(join(root, "environment"));
+  writeFileSync(join(root, "environment/Dockerfile"), "ARG BENCH_BASE\nFROM ${BENCH_BASE}\n");
+  const env = baseImageTag(root);
+  assert.match(env, /^bench-env:[0-9a-f]{12}-[0-9a-f]{12}$/);
+  writeFileSync(join(docker, "codex.version"), "1.2.0\n");
+  assert.equal(baseImageTag(root), env);
+
+  assert.equal(attemptImageTag("bench-task-fix-login:latest", "claude-code"), "bench-attempt-fix-login-claude-code:latest");
 });

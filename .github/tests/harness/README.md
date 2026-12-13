@@ -43,8 +43,11 @@ patrz `docs/HANDOFF.md`.
 
 ## Billing probes
 
-Run `bash .github/tests/harness/billing.sh` with the pinned base image
-already built. Every case gets a fresh container with networking disabled.
+Run `bash .github/tests/harness/billing.sh`. Each route runs on the image
+of its own CLI (`bench-cli-claude-code`, `bench-cli-codex`); the script
+builds a missing one through the runner (`ensureCliImage`), so the first
+run needs network for the npm install. Every case gets a fresh container
+with networking disabled.
 The mock listens on loopback. The script checks Claude API key, Claude
 fake OAuth and Codex API key success and timeout, plus Claude 401 and 429
 responses. It checks request authentication type and scans the output
@@ -52,6 +55,7 @@ directory for the fixture credentials. It never uses the host login.
 
 OAuth header selection alone cannot establish subscription entitlement or
 exclude overages. The Codex probe exercises API auth only. Subscription attempts and judges have a separate offline test.
-Run `bash .github/tests/harness/subscriptions.sh <kit-image>` to check all
-three CLIs with synthetic logins and responses. Real logins and remaining
+Run `bash .github/tests/harness/subscriptions.sh <base-image>` (the CLI-free
+`bench-base:<hash>`; the CLIs are mocks) to check all three CLIs with
+synthetic logins and responses. Real logins and remaining
 quota require provider access.

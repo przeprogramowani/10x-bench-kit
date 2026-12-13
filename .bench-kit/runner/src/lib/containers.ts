@@ -3,10 +3,12 @@
  * Używane przez run / evaluate / assert / validate --assert.
  */
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { basename, dirname, join, resolve } from "node:path";
-import { HARNESSES, harnessVersion, type HarnessName } from "./harness.ts";
+import { antigravityPin, harnessVersion, type HarnessName } from "./harness.ts";
+import { downloadAntigravity } from "./antigravity.ts";
 
 export function sh(cmd: string, args: string[], opts: { cwd?: string; timeout?: number; env?: NodeJS.ProcessEnv } = {}) {
   return spawnSync(cmd, args, { encoding: "utf8" as const, maxBuffer: 64 * 1024 * 1024, ...opts });
@@ -275,10 +277,35 @@ export function engineMemoryBytes(engine: string): number | null {
   return result.status === 0 && Number.isFinite(bytes) && bytes > 0 ? bytes : null;
 }
 
-/** Tag obrazu kitu (harnessy w pinowanych wersjach), bez środowiska instancji. */
+/** Short SHA-256 of a list of files (names + contents). */
+function filesHash(files: string[]): string {
+  const hash = createHash("sha256");
+  for (const file of files) {
+    hash.update(basename(file));
+    hash.update("\0");
+    hash.update(readFileSync(file));
+    hash.update("\0");
+  }
+  return hash.digest("hex").slice(0, 12);
+}
+
+const dockerDir = (root: string): string => join(root, ".bench-kit", "docker");
+
+/** Files that belong to CLI images, not to the base image. */
+const isCliInput = (name: string): boolean => /\.version$|\.pin\.json$|^cli.*\.Dockerfile$/.test(name);
+
+/**
+ * Kit base image: OS, Node, Git, trial and evaluation scripts. No agent
+ * CLI. The tag is a hash of its own inputs, so a CLI pin never changes it.
+ */
 function kitImageTag(root: string): string {
-  const versions = Object.fromEntries(HARNESSES.map((h) => [h, harnessVersion(root, h)])) as Record<HarnessName, string>;
-  return `bench-base:oc${versions.opencode}-cc${versions["claude-code"]}-cx${versions.codex}-ag${versions.antigravity}`;
+  const dir = dockerDir(root);
+  const walk = (d: string): string[] =>
+    readdirSync(d).sort().flatMap((name) => {
+      const full = join(d, name);
+      return statSync(full).isDirectory() ? walk(full) : isCliInput(name) ? [] : [full];
+    });
+  return `bench-base:${filesHash(walk(dir))}`;
 }
 
 /**
@@ -317,11 +344,10 @@ function environmentHash(root: string): string {
 }
 
 /**
- * Tag obrazu bazowego prób i oceny. Bez `environment/` to obraz kitu
- * (wersje harnessów w tagu, więc bump pinu jednego CLI daje nowy obraz,
- * a nie cichą podmianę narzędzia pod istniejącymi próbami). Ze
- * środowiskiem: obraz pochodny, którego tag niesie też hash katalogu
- * environment/ — zmiana toolchainu to nowy obraz, nie cicha podmiana.
+ * Tag of the image that tasks and guards build on. Without
+ * `environment/` it is the kit base image. With it: a derived image whose
+ * tag also carries the hash of environment/. No agent CLI is in either,
+ * so a CLI version bump leaves this image, and guard results, untouched.
  */
 export function baseImageTag(root: string): string {
   const kit = kitImageTag(root);
@@ -329,33 +355,10 @@ export function baseImageTag(root: string): string {
   return `bench-env:${environmentHash(root)}-${kit.slice("bench-base:".length)}`;
 }
 
-/**
- * Buduje (lub odświeża z cache) obraz bazowy: obraz kitu ze wszystkimi
- * harnessami (OpenCode, Claude Code, Codex CLI) w pinowanych wersjach,
- * a gdy instancja ma `environment/Dockerfile` — na nim obraz pochodny
- * ze środowiskiem firmy. Zwraca tag obrazu, od którego startują obrazy zadań.
- */
+/** Builds (or refreshes from cache) the kit base image and returns its tag. */
 export function ensureKitImage(engine: string, root: string): string {
-  const versions = Object.fromEntries(HARNESSES.map((h) => [h, harnessVersion(root, h)])) as Record<HarnessName, string>;
   const kit = kitImageTag(root);
-  must(
-    engine,
-    [
-      "build",
-      "-q",
-      "--build-arg",
-      `OPENCODE_VERSION=${versions.opencode}`,
-      "--build-arg",
-      `CLAUDE_CODE_VERSION=${versions["claude-code"]}`,
-      "--build-arg",
-      `CODEX_VERSION=${versions.codex}`,
-      "-t",
-      kit,
-      join(root, ".bench-kit", "docker"),
-    ],
-    "budowa obrazu bazowego",
-    { timeout: 900_000 },
-  );
+  must(engine, ["build", "-q", "-t", kit, dockerDir(root)], "budowa obrazu bazowego", { timeout: 900_000 });
   return kit;
 }
 
@@ -365,7 +368,7 @@ export function ensureBaseImage(engine: string, root: string): string {
   if (!dockerfile) return kit;
   if (!/^\s*FROM\s+\$\{?BENCH_BASE\}?(\s|$)/m.test(readFileSync(dockerfile, "utf8"))) {
     throw new Error(
-      `${ENVIRONMENT_DIR}/Dockerfile musi startować od obrazu kitu: \`ARG BENCH_BASE\` + \`FROM \${BENCH_BASE}\` — harnessy prób i ocena żyją w tym obrazie`,
+      `${ENVIRONMENT_DIR}/Dockerfile musi startować od obrazu kitu: \`ARG BENCH_BASE\` + \`FROM \${BENCH_BASE}\` — skrypty prób i ocena żyją w tym obrazie`,
     );
   }
   const image = baseImageTag(root);
@@ -376,4 +379,99 @@ export function ensureBaseImage(engine: string, root: string): string {
     { timeout: 1_800_000 },
   );
   return image;
+}
+
+/**
+ * Agent CLI images. Each CLI lives in one directory, /opt/bench/cli/<name>,
+ * in its own image built on the kit base (bench-cli-<name>). Login and the
+ * subscription judge run on that image directly. An attempt image is a
+ * task image plus that one directory, so task dependencies install once
+ * per task, and bumping one CLI pin rebuilds only that CLI.
+ */
+export const CLI_ROOT = "/opt/bench/cli";
+
+const NPM_CLIS: Record<Exclude<HarnessName, "antigravity">, { pkg: string; bin: string }> = {
+  opencode: { pkg: "opencode-ai", bin: "opencode" },
+  "claude-code": { pkg: "@anthropic-ai/claude-code", bin: "claude" },
+  codex: { pkg: "@openai/codex", bin: "codex" },
+};
+
+const cliDockerfile = (root: string, harness: HarnessName): string =>
+  join(dockerDir(root), harness === "antigravity" ? "cli-antigravity.Dockerfile" : "cli.Dockerfile");
+
+/** Tag from the CLI's own inputs: its pin, its Dockerfile and the base image. */
+export function cliImageTag(root: string, harness: HarnessName): string {
+  const inputs = createHash("sha256")
+    .update(kitImageTag(root))
+    .update(readFileSync(cliDockerfile(root, harness)))
+    .update(harness === "antigravity" ? JSON.stringify(antigravityPin(root)) : "")
+    .digest("hex")
+    .slice(0, 12);
+  return `bench-cli-${harness}:${harnessVersion(root, harness)}-${inputs}`;
+}
+
+const imagePresent = (engine: string, image: string): boolean => sh(engine, ["image", "inspect", image], { timeout: 30_000 }).status === 0;
+
+/**
+ * Builds the image of one agent CLI, unless it already exists (the tag
+ * covers every input). Only the CLI a run needs is built: a failed
+ * download of one CLI blocks only the runs that use it.
+ */
+export function ensureCliImage(engine: string, root: string, harness: HarnessName): string {
+  const image = cliImageTag(root, harness);
+  if (imagePresent(engine, image)) return image;
+  const base = ensureKitImage(engine, root);
+  const version = harnessVersion(root, harness);
+  const common = ["build", "-q", "--build-arg", `BENCH_BASE=${base}`, "--build-arg", `CLI_VERSION=${version}`, "-t", image, "-f"];
+  if (harness !== "antigravity") {
+    const { pkg, bin } = NPM_CLIS[harness];
+    must(
+      engine,
+      [...common, cliDockerfile(root, harness), "--build-arg", `CLI_NAME=${harness}`, "--build-arg", `CLI_PACKAGE=${pkg}`,
+        "--build-arg", `CLI_BIN=${bin}`, dockerDir(root)],
+      `budowa obrazu CLI ${harness}`,
+      { timeout: 900_000 },
+    );
+    return image;
+  }
+  // The host downloads and verifies the archive; the image only copies it in.
+  const arch = must(engine, ["image", "inspect", "--format", "{{.Architecture}}", base], "CLI architecture").trim();
+  const context = mkdtempSync(join(tmpdir(), "bench-cli-antigravity-"));
+  try {
+    downloadAntigravity(antigravityPin(root), arch, join(context, "cli.tar.gz"));
+    must(engine, [...common, cliDockerfile(root, harness), context], "budowa obrazu CLI antigravity", { timeout: 900_000 });
+  } finally {
+    removeTree(context);
+  }
+  return image;
+}
+
+/** Tag of the attempt image: one task plus one CLI. */
+export function attemptImageTag(taskImage: string, harness: HarnessName): string {
+  const task = taskImage.replace(/^bench-task-/, "").replace(/:latest$/, "");
+  return `bench-attempt-${task}-${harness}:latest`;
+}
+
+/**
+ * Attempt image = task image + one CLI directory copied in. One COPY
+ * layer: the task's dependencies are not installed again per CLI.
+ */
+export function ensureAttemptImage(engine: string, taskImage: string, cliImage: string, harness: HarnessName): string {
+  const image = attemptImageTag(taskImage, harness);
+  const context = mkdtempSync(join(tmpdir(), "bench-attempt-image-"));
+  try {
+    writeFileSync(
+      join(context, "Dockerfile"),
+      [`FROM ${taskImage}`, `COPY --from=${cliImage} ${CLI_ROOT}/${harness} ${CLI_ROOT}/${harness}`, `ENV PATH="${CLI_ROOT}/${harness}/shim:\${PATH}"`, ""].join("\n"),
+    );
+    must(engine, ["build", "-q", "-t", image, context], `budowa obrazu próby ${image}`, { timeout: 900_000 });
+  } finally {
+    removeTree(context);
+  }
+  return image;
+}
+
+/** Image ID (not the tag) or undefined when the image does not exist. */
+export function imageId(engine: string, image: string): string | undefined {
+  return sh(engine, ["image", "inspect", "--format", "{{.Id}}", image], { timeout: 30_000 }).stdout?.trim() || undefined;
 }

@@ -443,7 +443,7 @@ export function lineEndingsCheck(root: string, state: LineEndingsState = readLin
       detail: `.bench-kit/docker/trial.sh ma CRLF (core.autocrlf=${state.autocrlf || "nieustawione"}) — każda próba padnie na \`bash\\r\``,
       fix:
         "dodaj .gitattributes z `* text=auto eol=lf` (jest w template'cie, `10x bench-kit update`), " +
-        "przepisz pliki: `git checkout -- .bench-kit evaluation-pool`, potem usuń obrazy `bench-base*` i `bench-task-*` (zbudowane z CRLF)",
+        "przepisz pliki: `git checkout -- .bench-kit evaluation-pool`, potem usuń obrazy `bench-base*`, `bench-cli-*`, `bench-task-*` i `bench-attempt-*` (zbudowane z CRLF)",
     };
   }
   if (state.autocrlf === "true" && !state.gitattributesLf) {

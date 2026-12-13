@@ -65,7 +65,9 @@ Check per run: the CLI starts as root (`IS_SANDBOX=1`), auth works,
 provider's billing (OpenRouter activity page / Anthropic console). If a
 pinned CLI version is too old for the current model ids, bump the pin in
 `.bench-kit/docker/<harness>.version` (that changes the base image tag
-and `harness_version` in attempts — note it in the changelog).
+and `harness_version` in attempts — note it in the changelog). *Since the
+per-CLI image split (`docs/SUBSCRIPTIONS_PLAN.md`, step 4) a pin bump
+rebuilds only that CLI's `bench-cli-<name>` image, not the base image.*
 
 ### 3. Offline harness e2e in CI
 

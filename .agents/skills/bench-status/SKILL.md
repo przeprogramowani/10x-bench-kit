@@ -104,7 +104,9 @@ key. Volume presence cannot verify login validity or remaining quota.
 
 If doctor shows the base image as not built yet (`obraz bazowy` WARN),
 **start the build in the background now** — a one-time 1–4 min wait
-that otherwise lands on the first task build:
+that otherwise lands on the first task build. The base image holds no
+agent CLI; each CLI image (`bench-cli-<name>`) is built later, only for
+the CLIs a run or `bench login <cli>` needs:
 
 ```
 (node --experimental-strip-types .bench-kit/runner/src/index.ts doctor --warm --offline > .bench-warm.log 2>&1 < /dev/null &)

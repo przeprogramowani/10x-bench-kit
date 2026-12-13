@@ -69,7 +69,7 @@ import { hostname } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { findInstanceRoot, loadConfig, loadTask } from "../lib/instance.ts";
-import { detectEngine, engineMemoryBytes, ensureBaseImage, sh } from "../lib/containers.ts";
+import { cliImageTag, detectEngine, engineMemoryBytes, ensureAttemptImage, ensureBaseImage, ensureCliImage, sh } from "../lib/containers.ts";
 import { prepareTaskImage, sanitize } from "../lib/prepare.ts";
 import { currentEvalEra, readJson, refreshRunMarker, runningMarkerState, writeRunMarker } from "../lib/matrix.ts";
 import { QUIET_HEARTBEAT_S, heartbeatAgeS, readProgress, requestStop } from "../lib/progress.ts";
@@ -360,6 +360,8 @@ async function checkpointAndStart(root: string, opts: StartOptions, result: Chec
   if (blockers.length) return reportNotReady(result, opts.json);
 
   const code = createHash("sha256").update(JSON.stringify({ root, plan: { jobs: plan.jobs, budget_usd: plan.budget_usd }, config, engine,
+    // CLI image tags cover the pin (version, and for Antigravity build and checksums) and the base image.
+    cli: [...new Set(specs.map(s => s.harness))].sort().map(h => cliImageTag(root, h)),
     eras: tasks.map(t => currentEvalEra(root, config, t)),
     evaluate: opts.evaluate, fundsCheck: opts.fundsCheck, breaker: opts.breaker, parallel: opts.parallel,
     evalParallel: opts.evalParallel })).digest("hex").slice(0, 12);
@@ -645,7 +647,10 @@ async function supervise(root: string, id: string): Promise<number> {
         const url = urls.get(task.repo);
         if (!url) throw new Error(`repo "${task.repo}" nie istnieje w base_repos`);
         proveTask(engine, root, baseImage, config, name, task, url);
-        prepareTaskImage(engine, root, baseImage, name, task, url);
+        const prepared = prepareTaskImage(engine, root, baseImage, name, task, url);
+        // One attempt image per CLI of this task's queued jobs: task image + one CLI directory.
+        const harnesses = new Set(run.jobs.filter((j) => j.task === name && j.phase === "queued").map((j) => resolveModel(j.model, config).harness));
+        for (const harness of harnesses) ensureAttemptImage(engine, prepared.image, ensureCliImage(engine, root, harness), harness);
         event({ event: "prepared", task: name });
       } catch (err) {
         say(String(err));

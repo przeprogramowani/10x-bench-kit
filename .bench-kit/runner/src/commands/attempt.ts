@@ -67,7 +67,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, w
 import { hostname } from "node:os";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { findInstanceRoot, loadConfig, loadTask } from "../lib/instance.ts";
-import { baseImageTag, detectEngine, engineMemoryBytes, ensureBaseImage, resourceLimitArgs, sh, shAsync, signalFromExit } from "../lib/containers.ts";
+import { attemptImageTag, baseImageTag, cliImageTag, detectEngine, engineMemoryBytes, ensureAttemptImage, ensureBaseImage, ensureCliImage, imageId, resourceLimitArgs, sh, shAsync, signalFromExit } from "../lib/containers.ts";
 import { hashTaskDir } from "../lib/era.ts";
 import { writeRunMarker } from "../lib/matrix.ts";
 import { planMatrix, readRunningMarker } from "../lib/plan.ts";
@@ -88,7 +88,7 @@ import {
   writeJsonAtomic,
   type StopRequest,
 } from "../lib/progress.ts";
-import { harnessVersion, resolveModel, checkIdentity, subscriptionBlock, trialEnvNames, type ResolvedModel, type HarnessModel } from "../lib/harness.ts";
+import { harnessVersion, resolveModel, checkIdentity, subscriptionBlock, trialEnvNames, type ResolvedModel, type HarnessModel, type HarnessName } from "../lib/harness.ts";
 import { opencodeConfigContent, trialOperatorConfig } from "../lib/opencode-config.ts";
 import {
   catalogLimits,
@@ -495,6 +495,26 @@ export async function attemptCommand(args: string[]): Promise<number> {
       taskHashes.set(name, hashTaskDir(join(root, "tasks", name)));
     }
 
+    // Attempt image = task image + the one CLI this model runs on. Only the
+    // CLIs of this matrix are built; guards keep using the CLI-free task image.
+    const cliImages = new Map<HarnessName, string>();
+    const attemptImages = new Map<string, string>();
+    const attemptImage = (taskImage: string, harness: HarnessName): string => {
+      const key = `${taskImage}\0${harness}`;
+      let image = attemptImages.get(key);
+      if (!image) {
+        let cli = cliImages.get(harness);
+        if (!cli) {
+          cli = opts.prepared && imageExists(engine, cliImageTag(root, harness)) ? cliImageTag(root, harness) : ensureCliImage(engine, root, harness);
+          cliImages.set(harness, cli);
+        }
+        const tag = attemptImageTag(taskImage, harness);
+        image = opts.prepared && imageExists(engine, tag) ? tag : ensureAttemptImage(engine, taskImage, cli, harness);
+        attemptImages.set(key, image);
+      }
+      return image;
+    };
+
     // --- próby: pool --parallel, bez sieci do repo ---
     const trialConfigs = new Map<string, string>();
     for (const spec of harnessSpecs.values()) {
@@ -519,6 +539,8 @@ export async function attemptCommand(args: string[]): Promise<number> {
       name: string;
       task: Task;
       image: string;
+      /** Task image + CLI: what the attempt container runs on. */
+      runImage: string;
       startSha: string;
       model: string;
       harness: ResolvedModel;
@@ -535,7 +557,8 @@ export async function attemptCommand(args: string[]): Promise<number> {
       const memoryMb = task.memory_mb ?? config.resources.memory_mb ?? null;
       const limitArgs = resourceLimitArgs(memoryMb, config.resources.pids_limit ?? null);
       for (const trial of cell.numbers) {
-        specs.push({ name: cell.task, task, image, startSha, model: cell.model, harness: harnessSpecs.get(cell.model)!, trial, memoryMb, limitArgs });
+        const harness = harnessSpecs.get(cell.model)!;
+        specs.push({ name: cell.task, task, image, runImage: attemptImage(image, harness.harness), startSha, model: cell.model, harness, trial, memoryMb, limitArgs });
       }
     }
 
@@ -556,7 +579,7 @@ export async function attemptCommand(args: string[]): Promise<number> {
       }
     }
 
-    const runTrial = async ({ name, task, image, startSha, model, harness, trial, memoryMb, limitArgs }: TrialSpec) => {
+    const runTrial = async ({ name, task, image, runImage, startSha, model, harness, trial, memoryMb, limitArgs }: TrialSpec) => {
       const trialDir = join(outDir, name, sanitize(model), `trial-${trial}`);
       const envArgs = trialEnvNames(harness).flatMap(name => ["-e", name]);
       const content = trialConfigs.get(model);
@@ -671,7 +694,7 @@ export async function attemptCommand(args: string[]): Promise<number> {
             ...envArgs,
             ...subscriptionArgs(harness),
             ...(trialEnv ? ["-e", "OPENCODE_CONFIG_CONTENT"] : []),
-            image,
+            runImage,
             "/bench/trial.sh",
             String(task.timeout_s),
             harness.harness,
@@ -827,7 +850,7 @@ export async function attemptCommand(args: string[]): Promise<number> {
             model,
             identity: harness.identity,
             ...billingFields(metrics, harness.identity.auth),
-            harness: { name: harness.harness, version: harnessVersion(root, harness.harness), route: harness.route },
+            harness: { name: harness.harness, version: harnessVersion(root, harness.harness), route: harness.route, image_id: imageId(engine, cliImages.get(harness.harness) ?? "") },
             context_files: contextFiles === null ? null : { present: contextFiles, policy: config.defaults.context_files },
             trial,
             image,

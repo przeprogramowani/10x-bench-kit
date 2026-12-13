@@ -16,8 +16,6 @@ case "$1" in
     ;;
   antigravity)
     export XDG_DATA_HOME=/root/.local/share
-    binary="/bench/login/bin/agy-$(node -p 'require("/bench/antigravity.pin.json").version')"
-    [ -x "$binary" ] && ln -s "$binary" /usr/local/bin/agy || exit 1
     cp -a /bench/login/.gemini /root/ || exit 1
     for dir in .config .local; do
       if [ -d "/bench/login/$dir" ]; then cp -a "/bench/login/$dir" /root/ || exit 1; fi

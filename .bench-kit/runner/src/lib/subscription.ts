@@ -1,8 +1,7 @@
-import { installAntigravity } from "./antigravity.ts";
 import { spawnSync } from "node:child_process";
-import { detectEngine, ensureKitImage, sh } from "./containers.ts";
+import { detectEngine, ensureCliImage, ensureKitImage, sh } from "./containers.ts";
 import { findInstanceRoot } from "./instance.ts";
-import { antigravityPin, harnessVersion, subscriptionBlock, subscriptionJudge, type HarnessName, type ResolvedModel } from "./harness.ts";
+import { subscriptionBlock, subscriptionJudge, type HarnessName, type ResolvedModel } from "./harness.ts";
 
 const login = {
   "claude-code": ["claude", "auth", "login", "--claudeai"],
@@ -23,13 +22,9 @@ export async function loginCommand(args: string[]) {
   }
   try {
     const engine = detectEngine(null);
-    const image = ensureKitImage(engine, root);
+    // The CLI comes from its own image. The volume keeps credentials only.
+    const image = ensureCliImage(engine, root, harness);
     const command = [...login[harness]];
-    if (harness === "antigravity") {
-      const pin = antigravityPin(root);
-      await installAntigravity(engine, image, volume(harness), pin);
-      command[0] = "/root/bin/agy-" + pin.version;
-    }
     console.log("Use subscription sign-in only. For agy, sign in with Google and exit without starting a task.");
     return spawnSync(engine, ["run", "--rm", "-it", "-v", volume(harness) + ":/root",
       "-e", "XDG_DATA_HOME=/root/.local/share", "-w", "/tmp", image, ...command], { stdio: "inherit" }).status ?? 1;
@@ -90,7 +85,8 @@ export function callSubscriptionJudge(root: string, forced: string | null, id: s
   const spec = subscriptionJudge(id);
   const engine = detectEngine(forced);
   checkSubscriptions(engine, [spec]);
-  const image = ensureKitImage(engine, root);
+  // CLI image only: prompt on stdin, empty working directory, no repository.
+  const image = ensureCliImage(engine, root, spec.harness);
   const result = spawnSync(engine, ["run", "--rm", "-i", ...subscriptionArgs(spec), "-w", "/tmp",
     image, "timeout", "-k", "10", "300", "bash", "/bench/judge.sh", spec.harness, spec.cliModel],
     { input: prompt, encoding: "utf8", timeout: 330000, maxBuffer: 8 * 1024 * 1024 });

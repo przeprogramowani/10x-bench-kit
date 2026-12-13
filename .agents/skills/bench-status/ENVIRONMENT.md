@@ -1,7 +1,9 @@
 # Environment: the toolchain the base repo needs
 
-Trials and evaluation run in containers built from the kit's image
-(`node:22-bookworm-slim` + git + the agent CLIs). A JS/TS repo needs
+Trials and evaluation run in containers built from the kit's base image
+(`node:26-bookworm-slim` + git + the trial and evaluation scripts; no
+agent CLI — each CLI is its own image, copied into the attempt image
+only, so guards never see it). A JS/TS repo needs
 nothing more. A repo in Go, Python, Java, Rust… needs its toolchain
 **in the image**, never on this machine: host installs drift between
 machines and between pins, and results stop being comparable.
@@ -53,6 +55,10 @@ RUN uv python install 3.12 && ln -s "$(uv python find 3.12)" /usr/local/bin/pyth
 
 - Keep only what the repo needs; one Dockerfile serves all base repos
   of the instance.
+- Do not install agent CLIs here. The runner adds the selected CLI
+  from `/opt/bench/cli/<name>` to the attempt image and starts it on
+  the base image's Node by absolute path, so a project Node put first
+  in `PATH` does not affect the agent.
 - Prefer `COPY --from=<official image>` over `apt-get`: pinned, small,
   fast. The kit's image is Debian bookworm (glibc), so bookworm builds
   fit; Alpine (musl) ones do not.

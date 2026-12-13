@@ -13,9 +13,9 @@ machine or a VPS with a container engine. GitHub Actions handles
 readiness checks and optional leaderboard publication. Paid execution
 stays on the measurement host.
 
-Trials run in one of three agent CLIs ("harnesses"), all preinstalled in
-the trial image at pinned versions: **OpenCode**, **Claude Code**, and
-**OpenAI Codex CLI**. The harness is part of the model id, so the same
+Trials run in one of four agent CLIs ("harnesses"), each at a pinned
+version in its own image: **OpenCode**, **Claude Code**,
+**OpenAI Codex CLI** and **Google Antigravity** (subscription only). The harness is part of the model id, so the same
 model in two CLIs shows up as two contestants:
 
 | Model id in `defaults.models` | Runs in | Key |
@@ -68,8 +68,10 @@ Run `bench login codex`, `bench login claude-code` or `bench login antigravity`
 for each subscription CLI you use. Choose a subscription login (personal
 Google OAuth for Antigravity), then exit the CLI before starting any work.
 The runner stores the login in a dedicated engine volume named
-`bench-subscription-<cli>`. Antigravity downloads its pinned Linux binary
-at login. Repeat login after expiry or an Antigravity version change.
+`bench-subscription-<cli>`. The volume holds credentials only: the CLI
+comes from its own image, and the runner downloads the pinned Antigravity
+binary on the host and verifies its checksum before building that image.
+Repeat login after expiry.
 
 Use trusted tasks and repositories only. Processes inside the container can
 read its dedicated login. The volume is mounted read-only. Each trial and
