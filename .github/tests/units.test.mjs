@@ -1314,3 +1314,15 @@ test("environment selection accepts numeric pins only and flags serialized liter
   writeFileSync(join(root,"export.test.ts"),`expect(output).toContain('title: "a "b""');\nexpect(count).toBe(5);`);
   assert.deepEqual(guardAudit(root),["export.test.ts:1"]);
 });
+
+test("containers: colima wykryta z DOCKER_HOST albo kontekstu dockera", async () => {
+  const { colimaProfile, colimaStartCommand } = await lib("containers.ts");
+  assert.equal(colimaProfile("unix:///Users/x/.colima/bench/docker.sock", undefined), "bench");
+  assert.equal(colimaProfile("unix:///Users/x/.colima/default/docker.sock", undefined), "default");
+  assert.equal(colimaProfile(undefined, "colima\n"), "default");
+  assert.equal(colimaProfile(undefined, "colima-bench"), "bench");
+  assert.equal(colimaProfile("unix:///var/run/docker.sock", undefined), null);
+  assert.equal(colimaProfile(undefined, "desktop-linux"), null);
+  assert.equal(colimaStartCommand("default"), "colima start");
+  assert.equal(colimaStartCommand("bench"), "colima start --profile bench");
+});

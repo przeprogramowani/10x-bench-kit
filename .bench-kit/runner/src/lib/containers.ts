@@ -79,6 +79,36 @@ export function removeTree(dir: string, fallback: { engine: string; image: strin
   console.error(`warn:  nie udało się usunąć katalogu tymczasowego ${dir} (${why}) — usuń ręcznie`);
 }
 
+/**
+ * Profil colima, na który wskazuje docker: socket z DOCKER_HOST
+ * (`~/.colima/<profil>/docker.sock`) albo nazwa kontekstu dockera
+ * (`colima` = default, `colima-<profil>`). null = to nie colima.
+ */
+export function colimaProfile(dockerHost: string | undefined, dockerContext: string | undefined): string | null {
+  const fromHost = dockerHost?.match(/\/\.colima\/([^/]+)\/docker\.sock$/)?.[1];
+  if (fromHost) return fromHost;
+  const ctx = dockerContext?.trim().match(/^colima(?:-(.+))?$/);
+  return ctx ? (ctx[1] ?? "default") : null;
+}
+
+/** `colima start` dla profilu — default bez flagi. */
+export function colimaStartCommand(profile: string): string {
+  return profile === "default" ? "colima start" : `colima start --profile ${profile}`;
+}
+
+/**
+ * Podpowiedź startu silnika, gdy nie odpowiada: colima wykryta z
+ * DOCKER_HOST / kontekstu dockera (VM zatrzymana, socket martwy) albo
+ * obecna w PATH — inaczej Docker Desktop / podman machine.
+ */
+export function engineStartHint(env: NodeJS.ProcessEnv = process.env): string {
+  const context = env.DOCKER_HOST ? undefined : sh("docker", ["context", "show"], { timeout: 5_000 }).stdout;
+  const profile = colimaProfile(env.DOCKER_HOST, context);
+  if (profile) return `\`${colimaStartCommand(profile)}\` (docker wskazuje na colimę, profil ${profile})`;
+  if (sh("colima", ["version"], { timeout: 5_000 }).status === 0) return "`colima start` / Docker Desktop / `podman machine start`";
+  return "Docker Desktop / `podman machine start`";
+}
+
 /** docker jeśli daemon odpowiada, inaczej podman — albo wymuszony --engine. */
 export function detectEngine(forced: string | null): string {
   const candidates = forced ? [forced] : ["docker", "podman"];
@@ -88,7 +118,7 @@ export function detectEngine(forced: string | null): string {
   throw new Error(
     forced
       ? `${forced} nie odpowiada — czy daemon/machine działa?`
-      : "ani docker, ani podman nie odpowiada — uruchom daemon/machine albo wskaż --engine",
+      : `ani docker, ani podman nie odpowiada — uruchom ${engineStartHint()} albo wskaż --engine`,
   );
 }
 

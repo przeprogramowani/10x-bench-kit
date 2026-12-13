@@ -25,7 +25,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { findInstanceRoot, loadConfig } from "../lib/instance.ts";
 import type { BenchConfig } from "../schemas/config.ts";
-import { baseImageTag, engineMemoryBytes, ensureBaseImage, environmentDockerfile, sh } from "../lib/containers.ts";
+import { baseImageTag, colimaProfile, engineMemoryBytes, engineStartHint, ensureBaseImage, environmentDockerfile, sh } from "../lib/containers.ts";
 import { gitAuthArgs } from "../lib/git-auth.ts";
 import { requiredKeysFor, resolveModel, subscriptionBlock } from "../lib/harness.ts";
 import { describeFunds, openRouterFunds, usesOpenRouter } from "../lib/funds.ts";
@@ -89,7 +89,7 @@ export async function doctorCommand(args: string[]): Promise<number> {
           name: "silnik kontenerów",
           status: "BRAK",
           detail: `${engines.join("/")} nie odpowiada`,
-          fix: "uruchom Docker Desktop / `podman machine start` (próby i ocena biegną w kontenerach)",
+          fix: `uruchom ${engineStartHint()} (próby i ocena biegną w kontenerach)`,
         },
   );
 
@@ -170,7 +170,7 @@ export async function doctorCommand(args: string[]): Promise<number> {
           name: "pamięć maszyny silnika",
           status: "BRAK",
           detail: `${gib.toFixed(1)} GiB < resources.memory_mb (${configuredMb} MiB) z bench.config.yaml`,
-          fix: "podnieś pamięć maszyny silnika (Docker Desktop → Resources / `podman machine set -m …`) albo obniż limit w configu",
+          fix: `podnieś pamięć maszyny silnika (${memoryRaiseHint(alive, configuredMb)}) albo obniż limit w configu`,
         });
       } else if (gib < MIN_GIB) {
         checks.push({
@@ -518,4 +518,16 @@ function workspacePerTrialMb(attemptsDir: string): number | null {
   });
   const mb = Number(found.stdout?.trim());
   return Number.isFinite(mb) && mb > 0 ? mb : null;
+}
+
+/** Jak podnieść pamięć maszyny silnika — colima ma własną komendę. */
+function memoryRaiseHint(engine: string, configuredMb: number): string {
+  const context = process.env.DOCKER_HOST ? undefined : sh("docker", ["context", "show"], { timeout: 5_000 }).stdout;
+  const profile = engine === "docker" ? colimaProfile(process.env.DOCKER_HOST, context) : null;
+  if (profile) {
+    const gib = Math.ceil(configuredMb / 1024) + 2;
+    const flag = profile === "default" ? "" : ` --profile ${profile}`;
+    return `colima: \`colima stop${flag} && colima start${flag} --memory ${gib}\``;
+  }
+  return "Docker Desktop → Resources / `podman machine set -m …`";
 }
