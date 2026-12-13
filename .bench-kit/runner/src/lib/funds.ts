@@ -8,9 +8,7 @@
  * Klucz z wyczerpanym limitem odmawia ("requires more credits", HTTP 402),
  * choć konto ma pieniądze — dostępne jest minimum z obu.
  *
- * Sieć zawodzi albo klucz nie ma uprawnień → `available: null` i ostrzeżenie,
- * nigdy blokada: bramka ma zatrzymać bieg skazany na porażkę, nie bieg,
- * którego nie umiemy wycenić (bezpiecznik `bench run` łapie resztę).
+ * Przy braku potwierdzenia salda zgłoś problem przed startem.
  */
 import { requiredKeysFor } from "./harness.ts";
 
@@ -41,16 +39,6 @@ export function usesOpenRouter(models: string[]): boolean {
   });
 }
 
-/** null means no OpenRouter calls. Judge fees are outside the trial projection. */
-export function openRouterProjection(
-  jobs: ReadonlyArray<{ identity: { model: string }; projected_usd: number | null }>,
-  judge: string | null,
-): number | null {
-  const routed = jobs.filter(j => usesOpenRouter([j.identity.model]));
-  if (!routed.length && !(judge && usesOpenRouter([judge]))) return null;
-  return routed.reduce((sum, j) => sum + (j.projected_usd ?? 0), 0);
-}
-
 async function getJson(path: string, key: string, fetchFn: typeof fetch): Promise<Record<string, unknown> | string> {
   try {
     const response = await fetchFn(`${API}${path}`, {
@@ -75,7 +63,9 @@ export async function openRouterFunds(key: string, fetchFn: typeof fetch = fetch
   if (typeof keyInfo === "string") notes.push(keyInfo);
   else {
     keyLimit = num(keyInfo.limit);
-    keyRemaining = keyLimit === null ? null : (num(keyInfo.limit_remaining) ?? Math.max(0, keyLimit - (num(keyInfo.usage) ?? 0)));
+    if (keyInfo.limit !== null && keyLimit === null) notes.push("/key: missing limit");
+    const usage = num(keyInfo.usage);
+    keyRemaining = num(keyInfo.limit_remaining) ?? (keyLimit !== null && usage !== null ? Math.max(0, keyLimit - usage) : null);
   }
   let accountRemaining: number | null = null;
   if (typeof credits === "string") notes.push(credits);
@@ -95,10 +85,7 @@ export async function openRouterFunds(key: string, fetchFn: typeof fetch = fetch
   };
 }
 
-/** Zapas na sędziego i rozrzut kosztu prób ponad projekcję. */
-export const FUNDS_MARGIN = 1.25;
-
-export type FundsVerdict = { level: "ok" | "warn" | "refuse"; message: string };
+export type FundsVerdict = { level: "ok" | "refuse"; message: string };
 
 const usd = (v: number) => `$${v.toFixed(2)}`;
 
@@ -110,36 +97,13 @@ export function describeFunds(f: Funds): string {
   return parts.join(", ") || "nieznane";
 }
 
-/**
- * Bramka przed startem: dostępne < projekcja → odmowa (bieg skończyłby się
- * w połowie na HTTP 402, a próby urwane w trakcie są stracone); dostępne
- * < projekcja × zapas → ostrzeżenie (sędzia i rozrzut kosztu).
- */
-export function fundsVerdict(f: Funds, projectedUsd: number): FundsVerdict {
+export function fundsVerdict(f: Funds): FundsVerdict {
   const where = describeFunds(f);
-  if (f.available === null) {
-    return { level: "warn", message: `środki OpenRouter nieznane (${f.notes.join("; ") || "brak danych"}) — bieg bez tej kontroli` };
+  if (f.available !== null && f.available <= 0) {
+    const fix = f.key_remaining === 0 ? "sprawdź limit klucza" : "doładuj konto";
+    return { level: "refuse", message: `brak środków OpenRouter (${where}) — ${fix}` };
   }
-  const short =
-    f.key_remaining !== null && f.key_remaining === f.available
-      ? "podnieś limit klucza (openrouter.ai → Settings → Keys)"
-      : "doładuj konto OpenRouter (openrouter.ai → Credits)";
-  if (f.available === 0 && projectedUsd === 0) {
-    return { level: "refuse", message: `brak środków OpenRouter (${where}) — ${short}` };
-  }
-  if (f.available < projectedUsd) {
-    return {
-      level: "refuse",
-      message:
-        `środki OpenRouter ${usd(f.available)} (${where}) < projekcja ${usd(projectedUsd)} — bieg urwałby się w połowie ` +
-        `na "requires more credits"; ${short} albo zawęź macierz (--tasks / --models / --trials)`,
-    };
-  }
-  if (f.available < projectedUsd * FUNDS_MARGIN) {
-    return {
-      level: "warn",
-      message: `środki OpenRouter ${usd(f.available)} (${where}) — ledwo ponad projekcję ${usd(projectedUsd)}, bez zapasu na sędziego i rozrzut kosztu; ${short}`,
-    };
-  }
-  return { level: "ok", message: `środki OpenRouter ${usd(f.available)} (${where})` };
+  if (f.available === null || f.notes.length || f.account_remaining === null || (f.key_limit !== null && f.key_remaining === null))
+    return { level: "refuse", message: `Nie można potwierdzić środków OpenRouter (${f.notes.join("; ") || "brak danych"})` };
+  return { level: "ok", message: `OpenRouter: ${where}` };
 }

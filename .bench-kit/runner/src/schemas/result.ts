@@ -38,7 +38,7 @@ export const EraStamps = z.object({
    * (sędzia z narzędziami, werdykt z pliku), "human", "none" (zadanie bez
    * sędziego). Część klucza ery. Brak pola = wynik sprzed wprowadzenia.
    */
-  judge_mode: z.enum(["api", "agent", "human", "none"]).optional(),
+  judge_mode: z.enum(["api", "subscription", "agent", "human", "none"]).optional(),
   /**
    * Próg sędziego obowiązujący przy wyliczeniu `passed` — część ery:
    * zmiana defaults.pass_threshold zmienia, co znaczy "zaliczone".

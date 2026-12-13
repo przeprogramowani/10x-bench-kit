@@ -51,5 +51,7 @@ responses. It checks request authentication type and scans the output
 directory for the fixture credentials. It never uses the host login.
 
 OAuth header selection alone cannot establish subscription entitlement or
-exclude overages. The Codex probe exercises API auth only. Neither provider
-is cleared for live subscription dispatch by these checks.
+exclude overages. The Codex probe exercises API auth only. Subscription attempts and judges have a separate offline test.
+Run `bash .github/tests/harness/subscriptions.sh <kit-image>` to check all
+three CLIs with synthetic logins and responses. Real logins and remaining
+quota require provider access.

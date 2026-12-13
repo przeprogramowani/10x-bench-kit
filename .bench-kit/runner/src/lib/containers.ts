@@ -278,7 +278,7 @@ export function engineMemoryBytes(engine: string): number | null {
 /** Tag obrazu kitu (harnessy w pinowanych wersjach), bez środowiska instancji. */
 function kitImageTag(root: string): string {
   const versions = Object.fromEntries(HARNESSES.map((h) => [h, harnessVersion(root, h)])) as Record<HarnessName, string>;
-  return `bench-base:oc${versions.opencode}-cc${versions["claude-code"]}-cx${versions.codex}`;
+  return `bench-base:oc${versions.opencode}-cc${versions["claude-code"]}-cx${versions.codex}-ag${versions.antigravity}`;
 }
 
 /**
@@ -335,7 +335,7 @@ export function baseImageTag(root: string): string {
  * a gdy instancja ma `environment/Dockerfile` — na nim obraz pochodny
  * ze środowiskiem firmy. Zwraca tag obrazu, od którego startują obrazy zadań.
  */
-export function ensureBaseImage(engine: string, root: string): string {
+export function ensureKitImage(engine: string, root: string): string {
   const versions = Object.fromEntries(HARNESSES.map((h) => [h, harnessVersion(root, h)])) as Record<HarnessName, string>;
   const kit = kitImageTag(root);
   must(
@@ -356,6 +356,11 @@ export function ensureBaseImage(engine: string, root: string): string {
     "budowa obrazu bazowego",
     { timeout: 900_000 },
   );
+  return kit;
+}
+
+export function ensureBaseImage(engine: string, root: string): string {
+  const kit = ensureKitImage(engine, root);
   const dockerfile = environmentDockerfile(root);
   if (!dockerfile) return kit;
   if (!/^\s*FROM\s+\$\{?BENCH_BASE\}?(\s|$)/m.test(readFileSync(dockerfile, "utf8"))) {

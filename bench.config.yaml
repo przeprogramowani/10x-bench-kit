@@ -27,6 +27,7 @@ judge:
   # z pliku (`--verdict --judge-mode agent`). Wyniki z innej ścieżki są
   # widoczne jako inna era.
   mode: api
+  # Alternatywnie mode: subscription oraz model: "antigravity:gemini-4-neon-high".
   # Budżet tokenów odpowiedzi sędziego. U modeli z rozumowaniem reasoning
   # liczy się do tego budżetu — za niski limit ucina JSON werdyktu
   # i zeruje składową judge z winy narzędzia, nie modelu.
@@ -40,14 +41,14 @@ judge:
   max_tokens: 8192
 
 # Opcjonalne profile. W defaults.models i --models mieszaj nazwy z pełnymi ID.
-# Subskrypcje są dostępne tylko w bench run --dry-run (założenie pełnego pokrycia).
+# Subskrypcja wymaga bench login <cli>. Próby i sędzia zużywają limit konta.
 # model_profiles:
 #   sonnet-api: { model: "claude-code:claude-sonnet-5", auth: api_key }
 #   sonnet-sub: { model: "claude-code:claude-sonnet-5", auth: subscription }
 #   codex-sub: { model: "codex:gpt-5.1-codex", auth: subscription }
+#   gemini-sub: { model: "antigravity:gemini-4-neon-high", auth: subscription }
 # W defaults zostaw modele do wykonania, np. models: [sonnet-api, "codex:gpt-5.1-codex"]
-# Symulacja mieszana — bench run --dry-run --models sonnet-api,sonnet-sub,codex-sub
-# Oczekująca próba subscription blokuje start całego biegu. Nie ma przełączenia na API.
+# bench run --models sonnet-api,sonnet-sub,codex-sub,gemini-sub czeka na potwierdzenie.
 
 # Defaults biegu macierzy — nadpisywalne flagami `bench attempt`.
 defaults:

@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 pin() { cat ".bench-kit/docker/$1.version"; }
-image="bench-base:oc$(pin opencode)-cc$(pin claude-code)-cx$(pin codex)"
+image="bench-base:oc$(pin opencode)-cc$(pin claude-code)-cx$(pin codex)-ag$(pin antigravity)"
 for route in claude-key claude-oauth codex-key; do
   cases=(0 30000)
   if [[ $route == claude-oauth ]]; then cases+=(401 429); fi

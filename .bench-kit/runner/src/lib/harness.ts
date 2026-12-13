@@ -23,7 +23,7 @@ import type { BenchConfig } from "../schemas/config.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-export const HARNESSES = ["opencode", "claude-code", "codex"] as const;
+export const HARNESSES = ["opencode", "claude-code", "codex", "antigravity"] as const;
 export type HarnessName = (typeof HARNESSES)[number];
 
 export interface HarnessModel {
@@ -37,7 +37,14 @@ export interface HarnessModel {
   cliModel: string;
 }
 
-const PREFIX = /^(opencode|claude-code|codex):(.+)$/;
+const PREFIX = new RegExp("^(" + HARNESSES.join("|") + "):(.+)$");
+
+export function antigravityError(model: string, auth: string): string | null {
+  if (!model.startsWith("antigravity:")) return null;
+  if (auth !== "subscription" || !/^antigravity:gemini-[a-z0-9]+(?:[.-][a-z0-9]+)*$/.test(model))
+    return "Antigravity CLI requires a native antigravity:gemini-… profile with auth: subscription";
+  return null;
+}
 
 export function parseModelId(id: string): HarnessModel {
   const match = id.match(PREFIX);
@@ -96,6 +103,8 @@ export function underlyingModel(id: string): string | null {
     const rest = harness === "opencode" ? cliModel.slice("openrouter/".length) : cliModel;
     return rest.includes("/") ? slug(rest) : null;
   }
+  // agy accepts reasoning effort as a suffix on the same Gemini model.
+  if (harness === "antigravity") return `google/${slug(cliModel.replace(/-(low|medium|high|xhigh|max)$/, ""))}`;
   if (harness === "claude-code") return `anthropic/${slug(cliModel)}`;
   if (harness === "codex") return `openai/${slug(cliModel)}`;
   return cliModel.includes("/") ? slug(cliModel) : null;
@@ -112,6 +121,8 @@ export function resolveModel(id: string, config: Profiles) {
   const profile = Object.hasOwn(config.model_profiles ?? {}, id) ? config.model_profiles?.[id] : undefined;
   const model = profile?.model ?? id;
   const auth = profile?.auth ?? "api_key";
+  const error = antigravityError(model, auth);
+  if (error) throw new Error(`${id}: ${error}`);
   const spec = parseModelId(model);
   const identity = { model, auth, underlying: underlyingModel(model) };
   return { ...spec, id, identity };
@@ -126,15 +137,22 @@ export function checkIdentity(spec: ResolvedModel, saved: { model?: unknown; ide
   }
 }
 
+export function subscriptionJudge(model: string) {
+  return resolveModel("judge", { model_profiles: { judge: { model, auth: "subscription" } } });
+}
+
 export function subscriptionBlock(spec: ResolvedModel) {
   if (spec.identity.auth !== "subscription") return null;
-  return `${spec.id}: ${spec.harness} subscription — tylko --dry-run. Brak potwierdzenia izolacji sesji i blokady dopłat. Użyj osobnego profilu api_key.`;
+  if (spec.route !== "native" || spec.harness === "opencode")
+    return "subscription requires a native CLI";
+  return null;
 }
 
 /** Only names cross the Docker command line. Never forward a second credential. */
 export function trialEnvNames(spec: ResolvedModel, env = process.env) {
   const blocked = subscriptionBlock(spec);
   if (blocked) throw new Error(blocked);
+  if (spec.identity.auth === "subscription") return [];
   const keys = requiredKeysFor(spec.identity.model);
   const key = keys?.reverse().find(k => env[k]?.trim());
   const names = key ? [key] : [];

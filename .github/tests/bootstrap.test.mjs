@@ -647,8 +647,8 @@ test("README profile examples validate, keep live defaults and preserve instance
   for (const id of config.defaults.models) {
     assert.equal(subscriptionBlock(resolveModel(id, config)), null);
   }
-  const planning = Object.keys(config.model_profiles).map(id => resolveModel(id, config)).filter(subscriptionBlock);
-  assert.deepEqual(planning.map(s => s.harness).sort(), ["claude-code", "codex"]);
+  const planning = Object.keys(config.model_profiles).map(id => resolveModel(id, config)).filter(s => s.identity.auth === "subscription");
+  assert.deepEqual(planning.map(s => s.harness).sort(), ["antigravity", "claude-code", "codex"]);
   assert.ok(planning.every(s => s.route === "native"));
 
   const path = join(target, "bench.config.yaml");

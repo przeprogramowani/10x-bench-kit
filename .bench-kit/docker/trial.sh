@@ -7,7 +7,7 @@
 # env (-e), nigdy nie są w obrazie.
 #
 # Użycie: trial.sh <timeout_s> <harness> <route> <model>
-#   harness: opencode | claude-code | codex   (runner/src/lib/harness.ts)
+#   harness: opencode | claude-code | codex | antigravity   (runner/src/lib/harness.ts)
 #   route:   native | openrouter              (dostawca modelu)
 #   model:   nazwa modelu w konwencji danego CLI
 #
@@ -25,6 +25,10 @@ out=/bench/out
 openrouter_api="${BENCH_OPENROUTER_BASE_URL:-https://openrouter.ai/api}"
 
 cd /workspace
+if [ "${BENCH_SUBSCRIPTION:-}" = 1 ]; then
+  [ "$route" = native ] || exit 1
+  source /bench/subscription.sh "$harness"
+fi
 
 # Pliki instrukcji projektu, które agent ZASTAŁ (przed startem) — różne
 # CLI czytają różne pliki, więc to część kontekstu próby (attempt.json →
@@ -76,6 +80,14 @@ case "$harness" in
       >"$out/agent.log" 2>&1
     agent_exit=$?
     ;;
+  antigravity)
+    [ "${BENCH_SUBSCRIPTION:-}" = 1 ] || exit 1
+    run_agent timeout -s INT --kill-after=30 "$timeout_s" \
+      agy --model "$model" --dangerously-skip-permissions --disable-slash-commands \
+      --output-format stream-json -p "$(cat /bench/prompt.md)" \
+      >"$out/agent.log" 2>"$out/agent.stderr.log"
+    agent_exit=$?
+    ;;
   claude-code)
     export CLAUDE_CONFIG_DIR=/bench/claude-home
     # Kontener jest piaskownicą (root w jednorazowym kontenerze bez
@@ -121,7 +133,7 @@ base_url = "$openrouter_api/v1"
 command = "sh"
 args = ["-c", "printf %s \"\$OPENROUTER_API_KEY\""]
 EOF
-    else
+    elif [ "${BENCH_SUBSCRIPTION:-}" != 1 ]; then
       # codex exec czyta CODEX_API_KEY, nie OPENAI_API_KEY.
       export CODEX_API_KEY="${CODEX_API_KEY:-${OPENAI_API_KEY:-}}"
     fi
@@ -136,7 +148,7 @@ EOF
     agent_exit=$?
     ;;
   *)
-    echo "bench: nieznany harness \"$harness\" (opencode | claude-code | codex)" >"$out/agent.log"
+    echo "bench: nieznany harness \"$harness\" (opencode | claude-code | codex | antigravity)" >"$out/agent.log"
     agent_exit=2
     ;;
 esac
@@ -167,6 +179,7 @@ git diff --cached --binary "$(cat /bench/start-sha)" >"$out/patch.diff"
 case "$harness" in
   opencode) node --experimental-sqlite /bench/metrics-adapter/opencode.mjs "$XDG_DATA_HOME" "$out/metrics.json" "$wall_s" ;;
   claude-code) node /bench/metrics-adapter/claude-code.mjs "$out/agent.log" /bench/claude-home "$out/metrics.json" "$wall_s" ;;
+  antigravity) node /bench/metrics-adapter/antigravity.mjs "$out/agent.log" "$out/metrics.json" "$wall_s" ;;
   codex) node /bench/metrics-adapter/codex.mjs "$out/agent.log" /bench/codex-home "$out/metrics.json" "$wall_s" ;;
   *) printf '{"cost_usd":null,"tokens":{"input":null,"output":null},"duration_s":%s,"incomplete":true,"incomplete_reason":"nieznany harness"}\n' "$wall_s" >"$out/metrics.json" ;;
 esac

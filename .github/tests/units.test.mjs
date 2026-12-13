@@ -361,49 +361,6 @@ test("evaluate: fold werdyktu używa guardów tylko przy dowiedzionej świeżoś
   assert.match(stale(stamp, { ...fp, memory_mb: 8192 }, "c"), /limity/);
 });
 
-test("attempt: projekcja kosztu z zachowanych prób, szacunek z ceny × tokeny przy pierwszym pomiarze", async () => {
-  const { costSamples, projectTrialCost, TOKEN_PRIOR } = await command("attempt.ts");
-  const { priceTokens, catalogSlugFor } = await lib("pricing.ts");
-  const { parseModelId } = await lib("harness.ts");
-  const dir = tempDir("bench-proj-");
-  const put = (path, data) => {
-    mkdirSync(dirname(join(dir, path)), { recursive: true });
-    writeFileSync(join(dir, path), JSON.stringify(data));
-  };
-  const tokens = (n) => ({ input: n, output: n / 10, cache_read: n * 10, cache_write: 0 });
-  // Smoke: zachowana próba bez wyniku — jej koszt wchodzi do historii.
-  put("attempts/t/m-a/trial-1/attempt.json", { model: "m/a" });
-  put("attempts/t/m-a/trial-1/metrics.json", { cost_usd: 0.5, cost_source: "harness", tokens: tokens(1000) });
-  put("attempts/t/m-b/trial-1/attempt.json", { model: "m/b" });
-  put("attempts/t/m-b/trial-1/metrics.json", { cost_usd: null, cost_source: null, tokens: tokens(3000) });
-  put("attempts/t/m-b/trial-2.aborted-x/attempt.json", { model: "m/b" });
-  // Wynik bez zachowanej próby na tej maszynie + wynik zdublowany z próbą.
-  put("results/t/m-c/trial-1/result.json", { model: "m/c", cost_usd: 2, cost_source: "harness" });
-  put("results/t/m-a/trial-1/result.json", { model: "m/a", cost_usd: 99, cost_source: "harness" });
-  const samples = costSamples(join(dir, "attempts"), join(dir, "results"), "t");
-  assert.equal(samples.length, 3, "jedna próbka na trial-N, odłożone pominięte");
-
-  const price = { input: 1, output: 10, cache_read: 0.1 };
-  assert.deepEqual(projectTrialCost(samples, "m/a", price), { usd: 0.5, basis: "history", note: "" }, "metrics.json ma pierwszeństwo przed wynikiem");
-  const est = projectTrialCost(samples, "m/new", price);
-  assert.equal(est.basis, "estimate");
-  assert.equal(est.usd, priceTokens(tokens(2000), price), "mediana tokenów prób zadania (dowolny model)");
-  assert.match(est.note, /mediana tokenów 2/);
-  const prior = projectTrialCost([], "m/new", price);
-  assert.equal(prior.usd, priceTokens(TOKEN_PRIOR, price));
-  assert.match(prior.note, /TOKEN_PRIOR/);
-  assert.deepEqual(projectTrialCost(samples, "m/new", null), { usd: 1.25, basis: "other-models", note: "" });
-  assert.equal(projectTrialCost([], "m/new", null), null);
-  // Model z historią na innym zadaniu: jego koszt, gdy wyższy niż tokeny innych modeli.
-  const other = [{ model: "m/new", cost: 9, tokens: null }];
-  const cross = projectTrialCost(samples, "m/new", price, other);
-  assert.equal(cross.usd, 9);
-  assert.match(cross.note, /innych zadaniach \(1 prób\)/);
-  assert.equal(projectTrialCost(samples, "m/new", price, [{ model: "m/new", cost: 0.0001, tokens: null }]).usd, est.usd);
-  // OpenCode: slug katalogu bez prefiksu providera openrouter/ (cena do szacunku).
-  assert.equal(catalogSlugFor(parseModelId("openrouter/z-ai/glm-5")), "z-ai/glm-5");
-});
-
 test("run marker: bench status --wait widzi bieg w fazie przygotowania, martwy PID się nie liczy", async () => {
   const { writeRunMarker, liveRuns } = await lib("matrix.ts");
   const attempts = tempDir("runs-");
@@ -505,7 +462,7 @@ test("bench run: stan biegu na dysku — control.json, linia podsumowania, lista
   q.writeRun(root, run);
   assert.deepEqual(q.listRuns(root), [id]);
   assert.equal(q.readRun(root, id).spent_usd, 0.5);
-  assert.equal(q.runSummaryLine(run), "1 w toku · 1 w kolejce · 2 gotowe (1 PASS) · 1 nieudane — koszt $0.50 (+$0.25 w toku) / $5");
+  assert.equal(q.runSummaryLine(run), "1 w toku · 1 w kolejce · 2 gotowe (1 PASS) · 1 nieudane — znany koszt $0.50 (+$0.25 w toku) / $5");
   assert.equal(q.takeControl(root, id), null);
   q.writeControl(root, id, "pause");
   assert.equal(q.takeControl(root, id), "pause");
@@ -776,57 +733,22 @@ const planInstance = () => {
   }
   return root;
 };
-const benchCli = (args) => {
+const benchCli = (args, env = {}) => {
   try {
-    const stdout = execFileSync(process.execPath, ["--experimental-strip-types", join(ROOT, ".bench-kit", "runner", "src", "index.ts"), ...args], { encoding: "utf8", stdio: "pipe" });
+    const stdout = execFileSync(process.execPath, ["--experimental-strip-types", join(ROOT, ".bench-kit", "runner", "src", "index.ts"), ...args], { encoding: "utf8", stdio: "pipe", env: { ...process.env, OPENROUTER_API_KEY: "", ...env } });
     return { status: 0, stdout, stderr: "" };
   } catch (err) {
     return { status: err.status, stdout: String(err.stdout ?? ""), stderr: String(err.stderr ?? "") };
   }
 };
 
-test("bench run --dry-run: projekcja bez startu biegu; kod 3, gdy nie mieści się w budżecie", () => {
+test("checkpoint rejects missing keys without estimating spend or creating a run", () => {
   const root = planInstance();
-  // 1 zadanie × 3 modele × 3 próby, prior $0.70/próbę = $6.30 przy budżecie $10.
-  const ok = benchCli(["run", "--dry-run", "--root", root]);
-  assert.equal(ok.status, 0, ok.stderr);
-  assert.match(ok.stdout, /bench run --dry-run: 9 prób\(y\), projekcja ~\$6\.30 \/ budżet \$10 — mieści się w budżecie; nic nie uruchomiono/);
-  assert.doesNotMatch(ok.stdout, /wystartował w tle/);
-  const runs = () => readdirSync(join(root, "attempts", ".runs")).filter((name) => name.startsWith("r-"));
-  assert.deepEqual(runs(), [], "żaden bieg nie powstał");
-  const over = benchCli(["run", "--dry-run", "--max-cost", "5", "--root", root]);
-  assert.equal(over.status, 3);
-  assert.match(over.stderr, /projekcja ~\$6\.30 przekracza budżet biegu \$5/);
-  assert.deepEqual(runs(), []);
-});
-
-test("bench run: odmowa z powodu SZACUNKU mówi, jak dojść do projekcji z faktów (--trials 1, potem dobranie)", async () => {
-  const { budgetRefusal } = await command("run.ts");
-  // Macierz z kursu: 4 zadania × 2 modele × 3 próby, prior $0.70/próbę = $16.80 przy budżecie $10.
-  const jobs = ["t1", "t2", "t3", "t4"].flatMap((task) =>
-    ["m/a", "m/b"].flatMap((model) => [1, 2, 3].map((trial) => ({ task, model, trial, timeout_s: 1800, memory_mb: null, projected_usd: 0.7 }))),
-  );
-  const first = budgetRefusal({ jobs, projected_usd: 16.8, budget_usd: 10, estimated_trials: 24 });
-  assert.match(first, /^error: projekcja ~\$16\.80 przekracza budżet biegu \$10 — zawęź macierz/);
-  assert.match(first, /24 z 24 prób to SZACUNEK bez historii kosztu/);
-  assert.match(first, /z `--trials 1` \(8 prób, projekcja ~\$5\.60 — mieści się w budżecie\)/);
-  assert.match(first, /potem powtórz je z docelowym --trials/);
-  // Projekcja z historii: sam fakt przekroczenia, bez rady o szacunku.
-  const history = budgetRefusal({ jobs, projected_usd: 16.8, budget_usd: 10, estimated_trials: 0 });
-  assert.doesNotMatch(history, /SZACUNEK|--trials 1/);
-  assert.equal(history.split("\n").length, 1);
-  // Nawet jedna próba na komórkę nie mieści się w budżecie (albo to już --trials 1): mniejszy wycinek.
-  const tight = budgetRefusal({ jobs, projected_usd: 16.8, budget_usd: 3, estimated_trials: 24 });
-  assert.match(tight, /Zmierz najpierw mniejszy wycinek/);
-  assert.doesNotMatch(tight, /mieści się w budżecie/);
-  const single = budgetRefusal({ jobs: jobs.filter((j) => j.trial === 1), projected_usd: 5.6, budget_usd: 3, estimated_trials: 8 });
-  assert.match(single, /Zmierz najpierw mniejszy wycinek/);
-
-  // Ta sama treść z prawdziwego CLI (kod 3).
-  const over = benchCli(["run", "--max-cost", "5", "--root", planInstance()]);
-  assert.equal(over.status, 3);
-  assert.match(over.stderr, /9 z 9 prób to SZACUNEK/);
-  assert.match(over.stderr, /z `--trials 1` \(3 prób, projekcja ~\$2\.10 — mieści się w budżecie\)/);
+  const check = benchCli(["run", "--max-cost", "0.01", "--root", root]);
+  assert.equal(check.status, 1);
+  assert.match(check.stderr, /NOT READY.*OPENROUTER_API_KEY/);
+  assert.doesNotMatch(check.stdout, /projekcja|TOKEN_PRIOR|wystartował w tle/);
+  assert.deepEqual(readdirSync(join(root, "attempts/.runs")).filter(n => n.startsWith("r-")), []);
 });
 
 test("doctor: końce linii — CRLF w trial.sh to BRAK, autocrlf bez .gitattributes to WARN", async () => {
@@ -896,26 +818,25 @@ test("node 26: doctor, engines runnera i obraz prób mówią tę samą wersję",
   }
 });
 
-test("funds: dostępne = min(limit klucza, kredyty konta); odmowa poniżej projekcji, ostrzeżenie bez zapasu, nieznane nie blokuje", async () => {
+test("funds: dostępne = min(limit klucza, kredyty konta); tylko potwierdzone dodatnie środki pozwalają na start", async () => {
   const { openRouterFunds, fundsVerdict, usesOpenRouter } = await lib("funds.ts");
   const fake = (key, credits) => async (url) => ({ ok: true, json: async () => ({ data: url.endsWith("/key") ? key : credits }) });
   // Wyczerpany limit klucza przy pieniądzach na koncie (HTTP 402 w połowie biegu) → odmowa.
   const exhausted = await openRouterFunds("k", fake({ limit: 50, usage: 50.08, limit_remaining: 0 }, { total_credits: 470, total_usage: 447.45 }));
   assert.equal(exhausted.available, 0);
-  assert.equal(fundsVerdict(exhausted, 1.41).level, "refuse");
-  assert.match(fundsVerdict(exhausted, 1.41).message, /limit klucza/);
+  assert.equal(fundsVerdict(exhausted).level, "refuse");
+  assert.match(fundsVerdict(exhausted).message, /limit klucza/);
   // Klucz bez limitu: decyduje konto.
   const account = await openRouterFunds("k", fake({ limit: null, usage: 5 }, { total_credits: 100, total_usage: 90 }));
   assert.equal(account.available, 10);
-  assert.equal(fundsVerdict(account, 9).level, "warn");
-  assert.match(fundsVerdict(account, 9).message, /doładuj konto/);
-  assert.equal(fundsVerdict(account, 5).level, "ok");
-  // Sieć leży: ostrzeżenie, nigdy blokada.
+  assert.equal(fundsVerdict(account).level, "ok");
+  assert.equal(fundsVerdict({ ...account, available: 0.01, account_remaining: 0.01 }).level, "ok");
+  assert.equal(fundsVerdict({ ...account, available: 0, account_remaining: 0 }).level, "refuse");
   const offline = await openRouterFunds("k", async () => {
     throw new Error("offline");
   });
   assert.equal(offline.available, null);
-  assert.equal(fundsVerdict(offline, 100).level, "warn");
+  assert.equal(fundsVerdict(offline).level, "refuse");
   // Tylko modele płacące kluczem OpenRouter uruchamiają kontrolę.
   assert.equal(usesOpenRouter(["openrouter/openai/gpt-6.1-sol"]), true);
   assert.equal(usesOpenRouter(["claude-code:claude-sonnet-5-5"]), false);
@@ -943,11 +864,11 @@ test("profiles: explicit auth, isolated credentials, stable identity and native 
   assert.deepEqual(trialEnvNames(api, env), ["ANTHROPIC_API_KEY"]);
   assert.deepEqual(trialEnvNames(resolveModel("codex:gpt", valid), env), ["CODEX_API_KEY"]);
   assert.deepEqual(trialEnvNames(resolveModel("openrouter/a/b", valid), env), ["OPENROUTER_API_KEY"]);
-  assert.throws(() => trialEnvNames(max, env), /subscription/);
+  assert.deepEqual(trialEnvNames(max, env), []);
   assert.doesNotMatch(JSON.stringify(api), /fake-secret/);
 });
 
-test("profiles: mixed dry-run, no paid fallback, no reuse of an old profile", () => {
+test("profiles: mixed checkpoint, no paid fallback, no reuse of an old profile", () => {
   const root = planInstance();
   const file = join(root, "bench.config.yaml");
   writeFileSync(file, readFileSync(file, "utf8") + `
@@ -959,18 +880,14 @@ model_profiles:
   max: { model: "claude-code:sonnet", auth: subscription }
 `);
   const opts = ["--root", root, "--max-cost", "1", "--trials", "1", "--models"];
-  const dry = benchCli(["run", "--dry-run", ...opts, "key,plus,max"]);
-  assert.equal(dry.status, 0, dry.stderr);
-  assert.match(dry.stdout, /projekcja ~\$0.70/);
-  for (const args of [["attempt"], ["run"]]) {
-    const blocked = benchCli([...args, ...opts, "key,plus,max"]);
-    assert.equal(blocked.status, 1);
-    assert.match(blocked.stderr, /subscription/);
-  }
+  const check = benchCli(["run", ...opts, "key,plus,max"]);
+  assert.equal(check.status, 1);
+  assert.match(check.stderr, /NOT READY.*OPENROUTER_API_KEY/s);
+  assert.doesNotMatch(check.stdout, /projekcja/);
   const cell = join(root, "results", "another-task", "key", "trial-1");
   mkdirSync(cell, { recursive: true });
   writeFileSync(join(cell, "result.json"), JSON.stringify({ model: "key", identity: { model: "codex:other", auth: "api_key" } }));
-  assert.match(benchCli(["run", "--dry-run", ...opts, "key"]).stderr, /nową nazwę profilu/);
+  assert.match(benchCli(["run", ...opts, "key"]).stderr, /nową nazwę profilu/);
 });
 
 test("billing: $1.20 equivalent, $1 cap, unknown legacy cost and live accounting", async () => {
@@ -1030,7 +947,6 @@ test("report and analysis keep paid spend separate from cost per pass", () => {
 test("quota: immutable archive, recovery after rename, two windows and an independent API job", async () => {
   const { archiveInterruption, priorInterruptions, quotaWait, Interruption } = await lib("quota.ts");
   const { budgetState } = await lib("queue.ts");
-  const { costSamples } = await command("attempt.ts");
   const root = tempDir("bench-quota-");
   const dir = join(root, "attempts", "task", "max", "trial-1");
   const now = Date.UTC(2026, 11, 12);
@@ -1057,7 +973,7 @@ test("quota: immutable archive, recovery after rename, two windows and an indepe
   writeFileSync(join(dir, "attempt.json"), JSON.stringify({ model: "max" }));
   writeFileSync(join(dir, "metrics.json"), JSON.stringify({ cost_usd: 1.2, paid_usd: 0 }));
   assert.equal(archiveInterruption(dir, quota), target);
-  assert.deepEqual(costSamples(join(root, "attempts"), join(root, "results"), "task").map(s => s.cost), [1.2]);
+  assert.equal(JSON.parse(readFileSync(join(dir, "metrics.json"))).cost_usd, 1.2);
   job.interruptions[0].resets = [null];
   assert.match(quotaWait(sibling, jobs, now + 7200000), /sprawdź/);
 });
@@ -1074,7 +990,7 @@ test("OpenCode keeps only the selected provider and rejects hidden routing for p
   assert.equal(trialOperatorConfig(resolveModel("codex:gpt", {}), raw), undefined);
 });
 
-test("profile projection uses paid history and checks the concrete model against the judge", () => {
+test("checkpoint ignores historical prices and checks the concrete model against the judge", () => {
   const root = planInstance();
   const file = join(root, "bench.config.yaml");
   writeFileSync(file, readFileSync(file, "utf8") + `
@@ -1092,10 +1008,9 @@ model_profiles:
     }));
   }
   const opts = ["--root", root, "--max-cost", "1", "--trials", "1", "--models"];
-  assert.equal(benchCli(["run", "--dry-run", ...opts, "key"]).status, 3);
-  assert.equal(benchCli(["attempt", ...opts, "key"]).status, 3);
-  assert.equal(benchCli(["run", "--dry-run", ...opts, "plus"]).status, 0);
-  assert.match(benchCli(["run", "--dry-run", ...opts, "same"]).stderr, /model sędziego/);
+  assert.match(benchCli(["run", ...opts, "key"]).stderr, /NOT READY/);
+  assert.match(benchCli(["run", ...opts, "plus"]).stderr, /NOT READY/);
+  assert.match(benchCli(["run", ...opts, "same"]).stderr, /model sędziego/);
 });
 
 test("auth alone cannot confirm coverage or turn unknown live spend into a free trial", async () => {
@@ -1112,8 +1027,8 @@ test("auth alone cannot confirm coverage or turn unknown live spend into a free 
   assert.equal(live.cost_usd, 1.2);
   assert.equal(live.paid_usd, null);
   assert.equal(live.paid_source, null);
-  assert.equal(budgetState([{ phase: "running", live }], 5).over, true);
-  assert.equal(budgetState([{ phase: "done", ...live }], 5).over, true);
+  assert.equal(budgetState([{ phase: "running", live }], 5).over, false);
+  assert.equal(budgetState([{ phase: "done", ...live }], 5).over, false);
   assert.equal(budgetState([{ phase: "running", live }], null).over, false);
   const api = refreshProgress(dir, resolveModel(model, config), null);
   assert.equal(api.paid_usd, 1.2);
@@ -1121,7 +1036,7 @@ test("auth alone cannot confirm coverage or turn unknown live spend into a free 
   assert.equal(budgetState([{ phase: "running", live: api }], 5).over, false);
 });
 
-test("plan records both identities and projects actual paid history separately from session price", () => {
+test("pending jobs keep identities and omit cost forecasts", () => {
   const root = planInstance();
   const file = join(root, "bench.config.yaml");
   writeFileSync(file, readFileSync(file, "utf8") + `
@@ -1142,12 +1057,11 @@ model_profiles:
   const planned = benchCli(["attempt", "--plan-out", path, ...opts]);
   assert.equal(planned.status, 0, planned.stderr);
   const plan = JSON.parse(readFileSync(path));
-  assert.equal(plan.projected_usd, 0.8);
-  assert.deepEqual(plan.jobs.map(j => [j.model, j.identity.auth, j.identity.underlying, j.comparable_usd, j.projected_usd]), [
-    ["key", "api_key", "openai/gpt", 1.2, 0.8],
-    ["sub", "subscription", "openai/gpt", 1.2, 0],
+  assert.ok(!("projected_usd" in plan));
+  assert.deepEqual(plan.jobs.map(j => [j.model, j.identity.auth, j.identity.underlying]), [
+    ["key", "api_key", "openai/gpt"], ["sub", "subscription", "openai/gpt"],
   ]);
-  assert.equal(benchCli(["run", "--dry-run", ...opts]).status, 0);
+  assert.match(benchCli(["run", ...opts]).stderr, /NOT READY/);
 });
 
 test("host can finalize read-only Docker metrics without mutating the adapter file", { skip: process.platform === "win32" }, async () => {
@@ -1170,25 +1084,17 @@ test("host can finalize read-only Docker metrics without mutating the adapter fi
 });
 
 test("funds: profile IDs resolve before checking the provider share of a mixed plan", async () => {
-  const { openRouterProjection, fundsVerdict } = await lib("funds.ts");
+  const { usesOpenRouter } = await lib("funds.ts");
   const { resolveModel } = await lib("harness.ts");
   const config = { model_profiles: {
     routed: { model: "codex:openrouter/openai/gpt", auth: "api_key" },
     direct: { model: "codex:gpt", auth: "api_key" },
     sub: { model: "codex:gpt", auth: "subscription" },
   } };
-  const job = (model, projected_usd) => ({ model, identity: resolveModel(model, config).identity, projected_usd });
-  const native = [job("direct", 10), job("sub", 0)];
-  assert.equal(openRouterProjection(native, null), null);
-  assert.equal(openRouterProjection(native, "anthropic/claude"), null);
-  assert.equal(openRouterProjection(native, "openrouter/google/judge"), 0);
-  const jobs = [...native, job("routed", 0.5), job("openrouter/a/b", 0.25)];
-  const share = openRouterProjection(jobs, null);
-  assert.equal(share, 0.75);
-  const funds = { available: 1, key_remaining: null, key_limit: null, account_remaining: 1, notes: [] };
-  assert.equal(fundsVerdict(funds, share).level, "ok");
-  assert.equal(fundsVerdict({ ...funds, available: 0.6 }, share).level, "refuse");
-  assert.equal(fundsVerdict({ ...funds, available: 0, account_remaining: 0 }, 0).level, "refuse");
+  const models = ["direct", "sub"].map(id => resolveModel(id, config).identity.model);
+  assert.equal(usesOpenRouter(models), false);
+  assert.equal(usesOpenRouter([...models, "openrouter/google/judge"]), true);
+  assert.equal(usesOpenRouter([...models, resolveModel("routed", config).identity.model]), true);
 });
 
 test("resume checks profile identity before clearing the environment breaker", async () => {
@@ -1325,4 +1231,68 @@ test("containers: colima wykryta z DOCKER_HOST albo kontekstu dockera", async ()
   assert.equal(colimaProfile(undefined, "desktop-linux"), null);
   assert.equal(colimaStartCommand("default"), "colima start");
   assert.equal(colimaStartCommand("bench"), "colima start --profile bench");
+});
+
+test("native subscriptions: CLI identities, login gates and isolated judge transport", async () => {
+  const { BenchConfigSchema } = await import("../../.bench-kit/runner/src/schemas/config.ts");
+  const { resolveModel, trialEnvNames, subscriptionBlock } = await lib("harness.ts");
+  const { catalogSlugFor } = await lib("pricing.ts");
+  const base = { base_repos: [{ name: "test", url: "test" }], defaults: { models: ["sub"] } };
+  for (const model of ["antigravity:gemini-4-neon-high", "codex:gpt-5.1-codex", "claude-code:claude-sonnet-5"]) {
+    const config = BenchConfigSchema.parse({ ...base, judge: { mode: "subscription", model },
+      model_profiles: { sub: { model, auth: "subscription" } } });
+    const spec = resolveModel("sub", config);
+    assert.equal(subscriptionBlock(spec), null);
+    assert.deepEqual(trialEnvNames(spec, { OPENAI_API_KEY: "unused" }), []);
+    if (spec.harness === "antigravity") {
+      assert.equal(spec.identity.underlying, "google/gemini-4-neon");
+      assert.equal(catalogSlugFor(spec), spec.identity.underlying);
+    }
+  }
+  for (const model of ["antigravity:claude", "antigravity:openrouter/google/gemini-4", "codex:openrouter/openai/gpt", "google/gemini"]) {
+    assert.equal(BenchConfigSchema.safeParse({ ...base, judge: { mode: "subscription", model } }).success, false);
+  }
+  assert.throws(() => resolveModel("antigravity:gemini-4-neon", {}), /subscription/);
+});
+
+test("Antigravity usage: final total supersedes partial steps and includes cached input", () => {
+  const root = tempDir("bench-agy-");
+  const log = join(root, "agent.log");
+  const target = join(root, "metrics.json");
+  const usage = { input_tokens: 100, cache_read_tokens: 20, output_tokens: 13, thinking_tokens: 6 };
+  writeFileSync(log, [JSON.stringify({ event: "step_update", step_update: { step_index: 1, usage } }),
+    JSON.stringify({ event: "result", result: { status: "SUCCESS", usage } })].join("\n"));
+  execFileSync(process.execPath, [join(ROOT, ".bench-kit/docker/metrics-adapter/antigravity.mjs"), log, target, "11"]);
+  assert.deepEqual(JSON.parse(readFileSync(target)).tokens, { input: 80, cache_read: 20, output: 13, reasoning: 6 });
+});
+
+test("READY waits for confirmation and rejects a changed task", { skip: process.platform === "win32" }, () => {
+  const root = planInstance();
+  const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
+  git("init", "-q");
+  git("-c", "user.name=Bench", "-c", "user.email=bench@example.org", "commit", "--allow-empty", "-qm", "base");
+  const task = join(root, "tasks/demo-hello-bench");
+  writeFileSync(join(task, "task.yaml"), JSON.stringify({ repo: "local", commit: git("rev-parse", "HEAD"), timeout_s: 30,
+    weights: { static: 0, tests: 0, e2e: 0, judge: 1 }, evaluation: ["judge/default-rubric"], expires: "2030-01-01" }));
+  mkdirSync(join(root, "evaluation-pool/judge"), { recursive: true });
+  writeFileSync(join(root, "evaluation-pool/judge/default-rubric.md"), readFileSync(join(ROOT, "evaluation-pool/judge/default-rubric.md")));
+  writeFileSync(join(root, ".bench-kit/SCORING_VERSION"), "3");
+  writeFileSync(join(root, "bench.config.yaml"), JSON.stringify({
+    base_repos: [{ name: "local", url: root }], judge: { mode: "subscription", model: "antigravity:gemini-4-neon" },
+    defaults: { models: ["sub"], trials: 1 }, model_profiles: { sub: { model: "codex:gpt", auth: "subscription" } },
+    pricing: { sub: { input: 2, output: 10 } },
+  }));
+  mkdirSync(join(root, ".bench-kit/docker"));
+  for (const cli of ["opencode", "codex", "claude-code", "antigravity"])
+    writeFileSync(join(root, ".bench-kit/docker", cli + ".version"), "1");
+  const args = ["run", "--root", root, "--engine", "/usr/bin/true"];
+  const ready = benchCli(args);
+  assert.equal(ready.status, 0, ready.stderr + ready.stdout);
+  assert.match(ready.stdout, /READY — 1 attempt/);
+  assert.match(ready.stdout, /will use subscription quota/);
+  assert.doesNotMatch(ready.stdout, /\$|projection/);
+  const code = ready.stdout.match(/--confirm (\w+)/)[1];
+  writeFileSync(join(task, "prompt.md"), "changed");
+  assert.match(benchCli([...args, "--confirm", code]).stderr, /Confirmation does not match/);
+  assert.deepEqual(readdirSync(join(root, "attempts/.runs")).filter(n => n.startsWith("r-")), []);
 });

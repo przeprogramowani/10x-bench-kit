@@ -26,7 +26,7 @@ szacunek (`estimate`), pomiar (`metered`) lub potwierdzone pokrycie
 (`covered`). Jawne `null` zachowuje niewiadomą. Dla starszych danych API
 wydatek odpowiada znanemu kosztowi. Sędzia ma osobne `judge_cost_usd`.
 
-Obsługa subskrypcji pozostaje zablokowana przed wykonaniem. Kontrakt
+Próby subskrypcyjne bez potwierdzenia kwoty mają `paid_usd: null`. Kontrakt
 kolejki przewiduje potwierdzone przerwanie `quota` z UUID wykonania,
 kontem, oknami resetu, czasem i wydatkiem. Archiwum
 `trial-N.quota-<UUID>` zachowuje częściową pracę poza oceną i historią

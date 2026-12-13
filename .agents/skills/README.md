@@ -33,9 +33,9 @@ when the step needs them:
 - **bench-evaluate**: run models on it.
   - New tasks proven on the pin (`bench validate --assert`) before
     their first attempt.
-  - The matrix run: cost projection against the budget, preserved
+  - The matrix run: readiness and confirmation, preserved
     attempts, top-up.
-  - Evaluation with `bench evaluate`: guards plus the API judge on the
+  - Evaluation with `bench evaluate`: guards plus the configured judge on the
     diff. A new model is the same run with `--models <new>`.
 - **bench-analysis**: what it means.
   - `summarize.mjs` + `analytics.mjs` compute the routing decision:

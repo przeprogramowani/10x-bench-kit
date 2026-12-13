@@ -230,7 +230,7 @@ Run `summarize.mjs` and read the JSON.
 even when the concrete model is identical. Use the result's saved
 `identity.model` and `identity.auth` to identify CLI, provider and route.
 Older API results use their original model ID. Never relabel a historical
-row using the current config. Dry-run projections supply no observations.
+row using the current config. Subscription charges remain unknown without billing evidence.
 
 Read passes from the gate, the Wilson interval, `pass_hat_k`, median total,
 diff size, exclusions and other-era counts. Apply rule 3. When

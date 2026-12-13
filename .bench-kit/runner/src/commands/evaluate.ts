@@ -336,7 +336,8 @@ export async function evaluateCommand(args: string[]): Promise<number> {
         );
       }
     }
-    const judgeMode: "api" | "agent" | "human" = opts.judgeMode ?? "api";
+    const judgeMode = opts.judgeMode ?? (config.judge.mode === "subscription" ? "subscription" : "api");
+    const judgeSource = judgeMode === "subscription" ? "subscription-judge" : "api-judge";
     // Kopia werdyktu przy próbie (result.json/judge.json) służy audytowi
     // i `bench report --run attempts/…` — ale tylko dla oceny, która trafia
     // też do results/. Smoke (--no-write-results) jest jednorazowym sprawdzeniem
@@ -366,7 +367,7 @@ export async function evaluateCommand(args: string[]): Promise<number> {
           try {
             const mode = JSON.parse(readFileSync(existing, "utf8"))?.stamps?.judge_mode;
             if (mode === "agent" || mode === "human") {
-              console.error(`skip:  ${label} — wynik oceniony ścieżką "${mode}"; sędzia API go nie nadpisze (--overwrite-judged, jeśli to świadoma decyzja)`);
+              console.error(`skip:  ${label} — wynik oceniony ścieżką "${mode}"; ocena automatyczna go nie nadpisze (--overwrite-judged, jeśli to świadoma decyzja)`);
               continue;
             }
           } catch {
@@ -538,17 +539,18 @@ export async function evaluateCommand(args: string[]): Promise<number> {
               const patchDiff = readFileSync(join(dir, "patch.diff"), "utf8");
               const verdict = await judgeTrial(config.judge.model, taskPrompt, patchDiff, rubricText, {
                 maxTokens: config.judge.max_tokens,
+                subscription: judgeMode === "subscription" ? { root, engine: opts.engine } : undefined,
               });
               // Niepoprawny werdykt sędziego to awaria OCENY, nie porażka
               // modelu — bez wyniku, zamiast zera wliczonego do pass rate.
               if (verdict.invalid_reason) {
                 if (verdictAtAttempt) {
-                  writeFileSync(join(dir, "judge.json"), JSON.stringify([{ ref, source: "api-judge", ...verdict }], null, 2) + "\n");
+                  writeFileSync(join(dir, "judge.json"), JSON.stringify([{ ref, source: judgeSource, ...verdict }], null, 2) + "\n");
                 }
                 const audit = verdictAtAttempt ? "judge.json przy próbie" : `--no-write-results; surowa odpowiedź: ${verdict.raw.slice(-500)}`;
-                throw new Error(`sędzia API zwrócił niepoprawny werdykt dla ${ref}: ${verdict.invalid_reason} — wynik nie zapisany (${audit})`);
+                throw new Error(`sędzia (${judgeMode}) zwrócił niepoprawny werdykt dla ${ref}: ${verdict.invalid_reason} — wynik nie zapisany (${audit})`);
               }
-              verdicts.push({ ref, source: "api-judge", ...verdict });
+              verdicts.push({ ref, source: judgeSource, ...verdict });
             }
           }
           if (verdictAtAttempt) writeFileSync(join(dir, "judge.json"), JSON.stringify(verdicts, null, 2) + "\n");

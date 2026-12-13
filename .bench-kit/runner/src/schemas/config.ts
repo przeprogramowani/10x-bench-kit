@@ -1,5 +1,5 @@
 import { Auth } from "../lib/billing.ts";
-import { parseModelId, unknownHarnessPrefix } from "../lib/harness.ts";
+import { antigravityError, parseModelId, unknownHarnessPrefix } from "../lib/harness.ts";
 import { z } from "zod";
 
 /**
@@ -26,12 +26,12 @@ export const JudgeConfig = z.object({
   max_tokens: z.number().int().positive().default(8192),
   /**
    * Ścieżka oceny instancji — część bieżącej ery: "api" (sędzia API na
-   * diffie, domyślnie — jedyna ścieżka skilla bench-evaluate) albo "agent"
+   * diffie, domyślnie), "subscription" (natywny CLI w kontenerze) albo "agent"
    * (werdykty z pliku, `bench evaluate --verdict --judge-mode agent`). Wyniki ocenione inną ścieżką `bench
    * status` pokazuje jako nieświeże, z powodem; bench-analysis nie miesza
    * ich z bieżącymi. Smoke/CI może oceniać API — to jawnie inna era.
    */
-  mode: z.enum(["agent", "api"]).default("api"),
+  mode: z.enum(["agent", "api", "subscription"]).default("api"),
   /**
    * Fallback dla rubryk bez `version` we frontmatterze (kontrakt legacy).
    * Docelowo wersję deklaruje każda rubryka u siebie — stempel ery jest
@@ -65,14 +65,12 @@ export const BenchConfigSchema = z.object({
     /** Próg "pass" dla pass@k: próba zalicza, gdy total >= threshold. */
     pass_threshold: z.number().min(0).max(1).default(0.7),
     /**
-     * Sufit kosztu prób CAŁEGO biegu macierzy (USD). `bench run` robi
-     * projekcję kosztu z historii przed startem (projekcja > sufit =
-     * odmowa, kod 3) i pilnuje go NA ŻYWO: koszt zakończonych prób +
+     * Limit znanych wydatków na próby. Runner sumuje wydatki zakończonych prób i
      * koszt prób w toku z pulsu; przekroczenie kończy zlecanie
      * i zatrzymuje próby w toku (zachowane z `stopped`, bez oceny).
      * `bench attempt` uruchomiony wprost przerywa tylko zlecanie po
      * przekroczeniu sumy paid_usd z metrics.json. Zgoda człowieka jest
-     * potrzebna przy podnoszeniu budżetu, nie przy każdym uruchomieniu.
+     * potrzebna przy podnoszeniu budżetu i starcie biegu.
      * Brak pola = bez limitu.
      */
     max_cost_usd: z.number().positive().optional(),
@@ -146,21 +144,33 @@ export const BenchConfigSchema = z.object({
     })
     .default({}),
 }).superRefine(({ model_profiles, judge, defaults }, ctx) => {
-  if (!model_profiles) return;
+  if (judge.mode === "subscription") {
+    const error = antigravityError(judge.model, "subscription");
+    if (error || !/^(?:antigravity|codex|claude-code):[a-zA-Z0-9._-]+$/.test(judge.model))
+      ctx.addIssue({ code: "custom", path: ["judge", "model"], message: error ?? "Expected native subscription CLI model" });
+  } else if (judge.model.startsWith("antigravity:"))
+    ctx.addIssue({ code: "custom", path: ["judge", "model"], message: "judge.model requires an API model ID" });
   for (const [index, id] of defaults.models.entries()) {
-    if (!/[:/]/.test(id) && !Object.hasOwn(model_profiles, id))
+    const error = antigravityError(id, "api_key");
+    if (error) ctx.addIssue({ code: "custom", path: ["defaults", "models", index], message: error });
+    if (model_profiles && !/[:/]/.test(id) && !Object.hasOwn(model_profiles, id))
       ctx.addIssue({ code: "custom", path: ["defaults", "models", index], message: "Unknown model profile" });
   }
-  for (const [id, { model, auth }] of Object.entries(model_profiles)) {
+  for (const [id, { model, auth }] of Object.entries(model_profiles ?? {})) {
     const invalid = (message: string) => ctx.addIssue({ code: "custom", path: ["model_profiles", id], message });
     if (judge.model === id) invalid("judge.model requires an API model ID");
+    if (model.startsWith("antigravity:")) {
+      const error = antigravityError(model, auth);
+      if (error) invalid(error);
+      continue;
+    }
     if (unknownHarnessPrefix(model) || !/^(?:(?:codex|claude-code):(?:openrouter\/[^/\s]+\/)?[^/:\s]+|(?:opencode:)?[^/:\s]+\/[^\s]+)$/.test(model)) {
       invalid("Expected a concrete harness:model or provider/model ID");
       continue;
     }
     const spec = parseModelId(model);
     if (auth === "subscription" && (spec.harness === "opencode" || spec.route !== "native"))
-      invalid("subscription requires native claude-code or codex");
+      invalid("subscription requires native claude-code, codex or antigravity");
   }
 });
 

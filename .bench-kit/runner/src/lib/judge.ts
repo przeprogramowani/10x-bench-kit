@@ -14,6 +14,7 @@
  * Providery: `anthropic/<model>` (ANTHROPIC_API_KEY),
  * `openrouter/<model>` (OPENROUTER_API_KEY). Format id jak w OpenCode.
  */
+import { callSubscriptionJudge } from "./subscription.ts";
 import { parse as parseYaml } from "yaml";
 
 export interface JudgeCallMeta {
@@ -47,6 +48,7 @@ export interface JudgeOptions {
    * werdyktu — ucięty JSON to 0 z winy narzędzia, nie modelu.
    */
   maxTokens?: number;
+  subscription?: { root: string; engine?: string | null } | undefined;
 }
 
 export const JUDGE_MAX_TOKENS_DEFAULT = 8192;
@@ -254,7 +256,7 @@ export async function judgeTrial(
   options: JudgeOptions = {},
 ): Promise<JudgeVerdict> {
   const slash = judgeModel.indexOf("/");
-  if (slash === -1) throw new Error(`model sędziego "${judgeModel}" musi mieć format <provider>/<model>`);
+  if (!options.subscription && slash === -1) throw new Error(`model sędziego "${judgeModel}" musi mieć format <provider>/<model>`);
   const provider = judgeModel.slice(0, slash);
   const model = judgeModel.slice(slash + 1);
   const maxTokens = options.maxTokens ?? JUDGE_MAX_TOKENS_DEFAULT;
@@ -263,6 +265,7 @@ export async function judgeTrial(
   const prompt = buildJudgePrompt(taskPrompt, patchDiff, body);
 
   const call = async (): Promise<RawCall> => {
+    if (options.subscription) return callSubscriptionJudge(options.subscription.root, options.subscription.engine ?? null, judgeModel, prompt);
     if (provider === "anthropic") return callAnthropic(model, prompt, maxTokens);
     if (provider === "openrouter") return callOpenRouter(model, prompt, maxTokens);
     throw new Error(`nieobsługiwany provider sędziego: ${provider} (obsługiwane: anthropic, openrouter)`);

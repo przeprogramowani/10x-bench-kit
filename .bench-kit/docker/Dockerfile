@@ -31,6 +31,8 @@ RUN npm install -g opencode-ai@${OPENCODE_VERSION} && npm cache clean --force
 RUN npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION} && npm cache clean --force
 RUN npm install -g @openai/codex@${CODEX_VERSION} && npm cache clean --force
 
+COPY antigravity.version /bench/
+
 # Izolacja historyczna: świeże, puste katalogi stanu per próba — każdy
 # harness startuje bez śladu jakiejkolwiek wcześniejszej sesji, a adapter
 # metryk czyta wyłącznie stan tej jednej (OpenCode: XDG_DATA_HOME;
@@ -39,7 +41,7 @@ ENV XDG_DATA_HOME=/bench/xdg-data
 RUN mkdir -p /bench/xdg-data /bench/claude-home /bench/codex-home /bench/out /workspace
 
 # Cykl próby + adaptery metryk (szew harness ↔ kit) + ocena nie-LLM.
-COPY trial.sh /bench/trial.sh
+COPY trial.sh subscription.sh judge.sh /bench/
 COPY heartbeat.mjs /bench/heartbeat.mjs
 COPY metrics-adapter/ /bench/metrics-adapter/
 COPY evaluate.mjs /bench/evaluate.mjs

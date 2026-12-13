@@ -88,22 +88,19 @@ the next command.
 
 Run `bench doctor`. List each missing prerequisite with its fix. Resolve
 profile names in `defaults.models` through `model_profiles` before naming
-the provider key. Check the API judge separately, plus `BASE_REPO_TOKEN`
+the provider key. Check the configured judge separately, plus `BASE_REPO_TOKEN`
 for a private base repo reached over HTTPS. Key presence cannot prove a
 positive balance. Online, doctor checks the OpenRouter key limit and
 account credits for resolved OpenRouter models and the API judge.
-Report unknown funds as a warning. A low balance flagged by doctor is
-a readiness issue. The run compares available funds with the projected
-OpenRouter share of trial spend. Never bypass that check automatically.
+Check that both the key and account have funds. An empty or unverifiable
+balance blocks launch. Never bypass the check automatically.
 
-A default `auth: subscription` profile makes doctor report a blocker
-even if validation accepts the configuration. Explain that native Claude
-Code and Codex subscriptions currently support planning only. A successful
-`bench run --dry-run` assumes full coverage and proves neither account
-access nor protection against overages. Never request an OAuth token,
-copy a login or silently replace a subscription with an API key. For
-live defaults, suggest keeping subscription profiles available by name
-and selecting only the intended API routes in `defaults.models`.
+For native subscription CLIs use `bench login <cli>` in the instance.
+Only use trusted tasks. The container can read its dedicated login.
+Never copy host sessions or silently replace a subscription with an API
+key. Volume presence cannot verify login validity or remaining quota.
+`bench run` shows readiness and requires confirmation before dispatch.
+
 
 If doctor shows the base image as not built yet (`obraz bazowy` WARN),
 **start the build in the background now** — a one-time 1–4 min wait
@@ -157,14 +154,14 @@ the user says otherwise. Guidance when they do:
   provider route and `auth`. Direct IDs use `api_key`. A named profile
   has exactly `model` and `auth`. The concrete ID selects OpenCode by
   default, Claude Code with `claude-code:` or Codex with `codex:`.
-  `openrouter/` selects OpenRouter. Only native Claude Code and Codex
-  accept `subscription`. No subscription tier is needed. A new model or
+  `openrouter/` selects OpenRouter. Native Claude Code, Codex and Antigravity
+  (`antigravity:gemini-…`) accept `subscription`. Antigravity requires it. No subscription tier is needed. A new model or
   auth choice needs a fresh profile name. Keep the CLI fixed to compare
   models, and the model fixed to compare CLIs.
 - **Pricing** — `pricing` looks up the profile name first, then the
   concrete ID, then the catalog. Only OpenRouter routes are checked
   against that catalog during validation.
-- **Judge** — keep `judge.model` a concrete API ID. Check it against
+- **Judge** — use a concrete API ID or a native CLI ID with `judge.mode: subscription`. Check it against
   the underlying model across profiles and CLIs. An identical model is
   an error. A shared provider family produces a warning. Changing the
   judge, pass threshold or rubric version closes a comparison era.

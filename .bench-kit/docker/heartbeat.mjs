@@ -115,6 +115,7 @@ function liveMetrics(harness, out) {
     const args = {
       opencode: ["--experimental-sqlite", `${adapter}/opencode.mjs`, process.env.XDG_DATA_HOME ?? "/bench/xdg-data", target],
       "claude-code": [`${adapter}/claude-code.mjs`, join(out, "agent.log"), "/bench/claude-home", target],
+      antigravity: [`${adapter}/antigravity.mjs`, join(out, "agent.log"), target],
       codex: [`${adapter}/codex.mjs`, join(out, "agent.log"), "/bench/codex-home", target],
     }[harness];
     if (!args) return null;

@@ -24,7 +24,7 @@
  * (overrides) nie są stosowane — wycena z sum tokenów to estymata.
  */
 import type { BenchConfig } from "../schemas/config.ts";
-import { parseModelId, type HarnessModel } from "./harness.ts";
+import { parseModelId, underlyingModel, type HarnessModel } from "./harness.ts";
 
 /** Stawki w USD za 1M tokenów. */
 export interface Price {
@@ -55,12 +55,13 @@ export function costPolicy(spec: HarnessModel): CostPolicy {
  */
 export function catalogSlugFor(spec: HarnessModel): string | null {
   // OpenCode niesie pełne provider/model (`openrouter/x/y`, `anthropic/…`) —
-  // wyceny potrzebuje tylko szacunek projekcji (koszt próby daje harness).
+  // koszt próby daje harness.
   if (spec.harness === "opencode") {
     if (spec.route === "openrouter") return spec.cliModel.slice("openrouter/".length);
     return spec.cliModel.includes("/") ? spec.cliModel : null;
   }
   if (spec.route === "openrouter") return spec.cliModel;
+  if (spec.harness === "antigravity") return underlyingModel(spec.identity?.model ?? spec.id);
   if (spec.harness === "codex") return `openai/${spec.cliModel}`;
   if (spec.harness === "claude-code") {
     if (!spec.cliModel.startsWith("claude-")) return null;

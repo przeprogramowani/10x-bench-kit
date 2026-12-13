@@ -155,6 +155,7 @@ model_profiles:
   sonnet-api: { model: "claude-code:claude-sonnet-5", auth: api_key }
   sonnet-sub: { model: "claude-code:claude-sonnet-5", auth: subscription }
   codex-sub: { model: "codex:gpt-5.1-codex", auth: subscription }
+  gemini-sub: { model: "antigravity:gemini-4-neon-high", auth: subscription }
 
 defaults:
   models: [sonnet-api, "codex:gpt-5.1-codex"]
@@ -162,13 +163,19 @@ defaults:
 
 The concrete model selects the CLI. Each profile has its own history.
 Use a new name if you change the model or \`auth\`. Keep secrets in the
-host environment and use a separate API model ID for \`judge.model\`.
+host environment. For subscriptions use \`bench login codex\`,
+\`bench login claude-code\` or \`bench login antigravity\`. Choose subscription
+sign-in and exit. Use trusted tasks only. The container can read its
+dedicated login volume. Re-login after expiry or an Antigravity upgrade.
 
-Ask **bench-evaluate** to dry-run \`sonnet-api\`, \`sonnet-sub\` and \`codex-sub\`
-together. Native Claude Code and Codex subscriptions are planning only.
-A dry run assumes full coverage. Pending subscription trials block the
-whole live plan without falling back to an API key. Keep API routes in
-\`defaults.models\` for live runs.
+The judge can use a separate API model or \`judge.mode: subscription\`
+with a concrete native CLI ID such as \`antigravity:gemini-4-neon-high\`.
+Choose a different model from the ones under test. Changing the judge
+or mode starts a new comparison era.
+
+Ask **bench-evaluate** to run \`bench run\`. It checks readiness and waits
+for confirmation. OpenRouter needs positive credits and an available key
+limit. Subscription use counts against your quota and overages may apply.
 
 The budget tracks incremental trial spend (\`paid_usd\`). API charges may be
 estimates. **bench-analysis** compares reliability, quality of passing work
