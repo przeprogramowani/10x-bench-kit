@@ -1442,3 +1442,38 @@ test("doctor: DNS is checked from inside a container", async () => {
   writeFileSync(engine, "#!/bin/sh\nexit 127\n", { mode: 0o755 });
   assert.equal(dnsCheck(engine, "image"), null);
 });
+
+test("attempt: a rejected login is an environment failure that names the fix", async () => {
+  const { detectAuthFailure, detectHarnessFailure } = await command("attempt.ts");
+  const { resolveModel } = await lib("harness.ts");
+  const sub = (model) => resolveModel("sub", { model_profiles: { sub: { model, auth: "subscription" } } });
+  const trial = (log, stderr = "") => {
+    const dir = tempDir("bench-auth-");
+    writeFileSync(join(dir, "agent.log"), log);
+    writeFileSync(join(dir, "agent.stderr.log"), stderr);
+    return dir;
+  };
+  // Output of the real pinned CLIs started without a login (2026-12-13), key fields only.
+  const claude = '{"type":"system","subtype":"init"}\n{"type":"assistant","error":"authentication_failed"}\n' +
+    '{"type":"result","subtype":"success","is_error":true,"result":"Not logged in · Please run /login","api_error_status":null,"terminal_reason":"api_error"}\n';
+  const codex = '{"type":"error","message":"Reconnecting... 5/5 (unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: https://api.openai.com/v1/responses)"}\n' +
+    '{"type":"turn.failed","error":{"message":"unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: https://api.openai.com/v1/responses"}}\n';
+  const agy = 'Or, paste the authorization code here and press Enter:\n' +
+    '{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"authentication failed or timed out","usage":{"input_tokens":0,"output_tokens":0}}}\n';
+
+  assert.match(detectAuthFailure(trial(claude), sub("claude-code:claude-sonnet-5")), /Run bench login claude-code, then bench run resume/);
+  assert.match(detectAuthFailure(trial(codex), sub("codex:gpt-5.1-codex")), /Run bench login codex/);
+  assert.match(detectAuthFailure(trial(agy), sub("antigravity:gemini-3-pro")), /Run bench login antigravity/);
+  // With an API key the fix is the key, not a login.
+  const key = resolveModel("codex:gpt-5.1-codex", {});
+  assert.match(detectAuthFailure(trial(codex), key), /API key rejected by codex/);
+
+  // It is reported as a harness failure, also when agy hung until the timeout.
+  assert.match(detectHarnessFailure(trial(agy), { agent_exit: 124, timed_out: true }, sub("antigravity:gemini-3-pro")), /bench login antigravity/);
+  assert.match(detectHarnessFailure(trial(claude), { agent_exit: 1, timed_out: false }, sub("claude-code:claude-sonnet-5")), /bench login claude-code/);
+
+  // Not a login failure: the agent only read text about authentication, or the run succeeded.
+  const chatter = '{"type":"assistant","message":{"content":[{"type":"text","text":"The API returns 401 Unauthorized when not logged in"}]}}\n';
+  assert.equal(detectAuthFailure(trial(chatter), sub("claude-code:claude-sonnet-5")), null);
+  assert.equal(detectHarnessFailure(trial(claude), { agent_exit: 0, timed_out: false }, sub("claude-code:claude-sonnet-5")), null);
+});

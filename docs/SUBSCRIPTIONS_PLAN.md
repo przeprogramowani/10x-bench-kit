@@ -22,16 +22,20 @@ The spike for step 4 confirmed the one assumption the layout depends on: every C
 
 The open DNS question is answered. On the development machine the Colima VM's built-in resolver (192.168.5.3) timed out for every hostname while a public resolver worked, so it was never specific to Google's host. It is a machine issue, not a kit issue; the kit no longer downloads anything inside a container for Antigravity anyway.
 
-Still open:
+Checked without any account, on the real pinned binaries in their own images (2026-12-13):
 
-- **Step 2** — real-provider logins. **Nothing has touched a real provider.** Every subscription test uses a mock binary that accepts any command line containing the model name. That means these are still unproven:
-  - that each CLI can complete its login inside a container;
-  - that the `agy` flags in `trial.sh` and `judge.sh` exist in the pinned binary;
-  - that `agy` output has the `result` and `usage` fields the metrics adapter reads;
-  - that the judge flags (`claude --tools ""`, `codex --disable shell_tool`) really leave the judge without tools;
-  - how each provider signals an exhausted quota.
-- **Auth failure during a run** (part of step 3) — the runner still does not recognise a rejected login mid-run. It depends on the auth-failure messages step 2 records.
-- The step 4 acceptance checks that need real providers ("the step 2 real-provider checks pass again on the new images").
+- **Every flag the runner passes exists**: `agy` (`--model`, `--dangerously-skip-permissions`, `--disable-slash-commands`, `--input-format`, `--output-format`, `--settings`, `-p`), `claude` (`-p`, `--model`, `--tools`, `--no-session-persistence`, `--permission-mode`, `--output-format`, `--verbose`), `codex exec` (`--json`, `--disable`, `--ephemeral`, `--sandbox`, `--skip-git-repo-check`, `--dangerously-bypass-approvals-and-sandbox`, `-m`, `-C`).
+- **`agy` output has the fields the metrics adapter reads**: a final `{"event":"result","result":{"status":…,"usage":{"input_tokens","output_tokens","thinking_tokens","cache_read_tokens",…}}}` line. Seen on an error result only; a successful result was not observed.
+- **What a missing login looks like**: Claude Code ends with a result `is_error` "Not logged in · Please run /login" (exit 1); Codex ends with `turn.failed` "401 Unauthorized: Missing bearer or basic authentication" (exit 1); `agy` waits for an authorization code until the time limit, then writes a result with `"error":"authentication failed or timed out"`.
+- **Auth failure during a run is handled** (the open part of step 3): an attempt whose CLI reports a rejected login is an environment failure, not a model result. It is not retried, it trips the breaker, and the reason names the fix (`bench login <cli>`, then `bench run resume <id>`; for an API key: check the key). The patterns come from the outputs above; the message of a token that expires mid-run was not observed and is matched by common wording only.
+
+Still open, and only checkable with a real subscription account:
+
+- that each CLI completes its login inside a container (`bench login <cli>`) and that an attempt and a judge call then succeed;
+- that the judge flags (`claude --tools ""`, `codex --disable shell_tool`) really leave the judge without tools;
+- what an expired token and an exhausted quota look like. Quota detection is not implemented: `lib/quota.ts` only consumes a `quota` record that no adapter writes yet.
+
+This check does not need the maintainer's accounts in particular. Any one person with each subscription runs it once, on their own machine; the login stays in a Docker volume there and nothing from it enters the repo. Until someone has, subscription support should be labelled experimental in the release notes.
 
 ## The order, and why
 
@@ -146,4 +150,4 @@ One open question for the spike: Docker could not resolve Google's download host
 
 ## What I need from you
 
-- A time for the three logins in step 2, and consent to spend a small amount of quota on each account.
+- A decision: run the account checks above once before 0.46.0 (three sign-ins, a few tokens of quota each), or release with subscription support labelled experimental and let the first real user confirm it.

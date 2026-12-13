@@ -212,8 +212,15 @@ export function detectProviderError(
       return PROVIDER_ERROR_PATTERN.test(`status: ${data?.statusCode ?? ""} ${data?.message ?? ""}`);
     } catch { return false; }
   }
-  // Harnessy JSONL: tylko pola błędów (wynik is_error, turn.failed, error),
-  // nie cała treść — agent czytający kod o rate limitach to nie awaria.
+  return PROVIDER_ERROR_PATTERN.test(cliErrorText(trialDir, log));
+}
+
+/**
+ * Harnessy JSONL: tylko pola błędów (wynik is_error, turn.failed, error,
+ * wynik Antigravity ze statusem ERROR) i ogon stderr, nie cała treść —
+ * agent czytający kod o rate limitach albo logowaniu to nie awaria.
+ */
+function cliErrorText(trialDir: string, log: string): string {
   const errors: string[] = [];
   for (const line of log.split("\n")) {
     if (!line.startsWith("{")) continue;
@@ -222,13 +229,46 @@ export function detectProviderError(
       if (event.type === "result" && event.is_error === true) errors.push(`${String(event.api_error_status ?? "")} ${String(event.result ?? "")}`);
       if (event.type === "turn.failed") errors.push(String((event.error as { message?: unknown } | undefined)?.message ?? ""));
       if (event.type === "error") errors.push(String(event.message ?? ""));
+      const agy = event.event === "result" ? (event.result as { status?: unknown; error?: unknown } | undefined) : undefined;
+      if (agy && agy.status !== "SUCCESS") errors.push(String(agy.error ?? ""));
     } catch {
       // linia nie-JSON — pomijamy
     }
   }
   const stderrPath = join(trialDir, "agent.stderr.log");
   if (existsSync(stderrPath)) errors.push(readFileSync(stderrPath, "utf8").slice(-4000));
-  return PROVIDER_ERROR_PATTERN.test(errors.join("\n").slice(-8000));
+  return errors.join("\n").slice(-8000);
+}
+
+/**
+ * Wzorce odrzuconego logowania, zapisane z prawdziwych CLI w pinowanych
+ * wersjach, uruchomionych bez loginu (2026-12-13):
+ * - Claude Code 2.1.302: wynik is_error "Not logged in · Please run /login",
+ * - Codex 0.163.0: turn.failed "unexpected status 401 Unauthorized: Missing
+ *   bearer or basic authentication in header",
+ * - Antigravity 1.5.30: wynik ERROR "authentication failed or timed out"
+ *   (agy czeka na kod autoryzacji aż do timeoutu próby).
+ * Wygasły token w trakcie biegu nie był obserwowany — wzorzec obejmuje też
+ * typowe komunikaty 401 / authentication_error / wygasłego tokenu.
+ */
+const AUTH_ERROR_PATTERN =
+  /not logged in|please run \/login|authentication (?:failed|interrupted|required)|authentication_error|unauthenticated|\b401\b|unauthorized|invalid (?:api[ _-]?key|x-api-key|bearer|credentials)|(?:oauth |access |refresh )?token (?:has |is )?(?:expired|revoked|invalid)/i;
+
+/**
+ * Odrzucone logowanie (subskrypcja) albo klucz API — awaria środowiska,
+ * nie wynik modelu. Zwraca powód z gotowym następnym krokiem albo null.
+ * Czyta wyłącznie pola błędów CLI, także po timeoucie (agy bez loginu
+ * wisi do końca limitu czasu).
+ */
+export function detectAuthFailure(trialDir: string, spec: HarnessModel): string | null {
+  if (spec.harness === "opencode") return null;
+  const logPath = join(trialDir, "agent.log");
+  const log = existsSync(logPath) ? readFileSync(logPath, "utf8") : "";
+  const hit = cliErrorText(trialDir, log).match(AUTH_ERROR_PATTERN)?.[0];
+  if (!hit) return null;
+  return spec.identity?.auth === "subscription"
+    ? `login rejected by ${spec.harness} ("${hit}"). Run bench login ${spec.harness}, then bench run resume <id>`
+    : `API key rejected by ${spec.harness} ("${hit}"). Check the key in the environment, then bench run resume <id>`;
 }
 
 /** Sekwencje ANSI — OpenCode koloruje log także bez terminala. */
@@ -259,7 +299,13 @@ export function detectHarnessFailure(
   execution: { agent_exit: number; timed_out: boolean } | null,
   spec: HarnessModel,
 ): string | null {
-  if (!execution || execution.timed_out || signalFromExit(execution.agent_exit)) return null;
+  if (!execution) return null;
+  // A rejected login is checked before the timeout exit: agy without a login waits until the time limit.
+  if (execution.agent_exit !== 0 || execution.timed_out) {
+    const auth = detectAuthFailure(trialDir, spec);
+    if (auth) return auth;
+  }
+  if (execution.timed_out || signalFromExit(execution.agent_exit)) return null;
   const logPath = join(trialDir, "agent.log");
   const log = existsSync(logPath) ? readFileSync(logPath, "utf8").replace(ANSI_PATTERN, "") : "";
   if (spec.harness === "opencode") {
@@ -729,7 +775,9 @@ export async function attemptCommand(args: string[]): Promise<number> {
           );
           break;
         }
-        if ((providerError || harnessFailure || signal) && attempts === 1) {
+        // A rejected login will not fix itself: no retry (for agy it would be a second full timeout).
+        const authRejected = harnessFailure !== null && detectAuthFailure(trialDir, harness) !== null;
+        if ((providerError || harnessFailure || signal) && attempts === 1 && !authRejected) {
           const kind = providerError ? "provider-error" : harnessFailure ? "harness-error" : "signal-kill";
           const archive = join(trialDir, `${kind}-attempt-${attempts}`);
           mkdirSync(archive);
