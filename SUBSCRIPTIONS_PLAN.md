@@ -47,14 +47,16 @@ Two small cleanups go in the same commit:
 
 ## Step 2 — Prove auth with real providers
 
-One throwaway task, one attempt and one judgment per CLI. This uses a little quota on each account and needs you at the keyboard for the three logins.
+No task, no `bench run` and no judge rubric: a one-sentence prompt per CLI, sent through the same command lines the runner uses. This costs a few tokens of quota on each account and needs you at the keyboard for the three logins.
 
 For each of Claude Code, Codex and Antigravity:
 
 1. `bench login <cli>` — does sign-in complete in a container with no browser?
-2. One attempt through `bench run` — does it produce a patch, token counts and a clean exit?
-3. One judgment with `judge.mode: subscription` — is the verdict valid JSON, and did the judge run without tools?
-4. Repeat the attempt after the access token has expired (usually about an hour, or on the next day).
+2. Judge command line: pipe "Reply with the word OK" into `judge.sh <cli> <model>` in a container with the login mounted. An answer proves the login works without a terminal and that the judge flags exist.
+3. Attempt command line: run the CLI with the flags from `trial.sh` and the prompt "Create hello.txt containing the word hi" in an empty git directory. The file proves the agent can edit; the output shows whether the usage fields match what the metrics adapter reads.
+4. Repeat check 2 after the access token has expired (usually about an hour, or on the next day).
+
+The full path through `bench run` with a real task is already covered by the mocked end-to-end run. The first real benchmark run then exercises it for real, with the breaker in place.
 
 Check 4 is the one most likely to fail. A trial mounts the login volume read-only and copies the credentials into a private home, so a refreshed token is thrown away when the container exits. If a provider replaces the refresh token on each use, the stored login stops working after the first refresh. I don't know which of the three do this, so it has to be measured.
 
