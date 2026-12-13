@@ -319,7 +319,7 @@ function configuredJudgeMode() {
   const cfg = join(root, "bench.config.yaml");
   if (!existsSync(cfg)) return "agent";
   const block = readFileSync(cfg, "utf8").match(/^judge:\s*\n((?:[ \t]+.*\n?|\s*\n)*)/m)?.[1] ?? "";
-  return block.match(/^\s+mode:\s*["']?(agent|api)\b/m)?.[1] ?? "agent";
+  return block.match(/^\s+mode:\s*["']?(agent|api|subscription)\b/m)?.[1] ?? "agent";
 }
 const judgeMode = configuredJudgeMode();
 /** judge.model z configu (zapas heurystyki ery). */

@@ -1,5 +1,6 @@
 import { proveTask } from "../lib/proof.ts";
-import { billingFields, paid, comparable } from "../lib/billing.ts";
+import { checkSubscriptions, subscriptionArgs } from "../lib/subscription.ts";
+import { billingFields, paid } from "../lib/billing.ts";
 /**
  * bench attempt — LOKALNE wykonanie prób macierzy model × zadanie × próba,
  * produkujące ZACHOWANE PRÓBY (kontrakt: .bench-kit/ATTEMPT_FORMAT.md).
@@ -9,13 +10,11 @@ import { billingFields, paid, comparable } from "../lib/billing.ts";
  * Przebieg:
  * 1. Plan: docelowa liczba prób per komórka (model × zadanie); istniejące
  *    zachowane próby (attempt.json) się liczą — domyślnie DOGANIAMY braki
- *    (top-up), niczego nie nadpisując. Projekcja kosztu z historii
- *    results/ + sufit budżetu na CAŁY bieg macierzy (defaults.max_cost_usd
- *    albo --max-cost).
+ *    (top-up), niczego nie nadpisując. Limit wydatków obowiązuje podczas biegu.
  * 2. Przygotowanie (jedyny etap z siecią): obraz bazowy + obraz zadania
  *    (repo@pin + overlay + commit startowy, lib/prepare.ts).
  * 3. Próby: każda w jednorazowym kontenerze z pustym stanem harnessu
- *    (OpenCode / Claude Code / Codex — prefiks id modelu, lib/harness.ts);
+ *    (OpenCode / Claude Code / Codex / Antigravity — prefiks id modelu, lib/harness.ts);
  *    /bench/trial.sh → agent.log, patch.diff, metrics.json (koszt/tokeny
  *    ze stanu harnessu tej próby), execution.json, workspace/ (stan po
  *    pracy agenta — ZAWSZE zachowywany, poza gitem). Koszt harnessów bez
@@ -48,13 +47,11 @@ import { billingFields, paid, comparable } from "../lib/billing.ts";
  *   bench attempt [<zadanie> <model>]
  *                 [--tasks x,y] [--models a,b] [--trials n]
  *                 [--trial-index n] [--force] [--parallel n] [--smoke]
- *                 [--max-cost <usd>] [--out <dir>] [--plan-out <plik>] [--prepared]
+ *                 [--max-cost <usd>] [--out <dir>] [--prepared]
  *                 [--engine docker|podman] [--root <dir>]
  *
  * `--smoke` = sprawdzenie rur: 1 próba, tylko pierwszy model z listy.
  * `--trial-index n` = dokładnie próba nr n (chirurgiczny re-run z --force).
- * `--plan-out <plik>` = sam plan i projekcja kosztu jako JSON, bez silnika
- *   i bez prób (wejście supervisora `bench run`).
  * `--prepared` = użyj istniejących obrazów (bazowego i zadania), zamiast
  *   je budować — supervisor `bench run` przygotowuje je raz na bieg.
  *
@@ -66,13 +63,14 @@ import { billingFields, paid, comparable } from "../lib/billing.ts";
  * zachowana z `stopped` i wyłączona z oceny.
  * Domyślny cel: attempts/ w korzeniu instancji (kanoniczne drzewo prób).
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { findInstanceRoot, listTaskNames, loadConfig, loadTask } from "../lib/instance.ts";
-import { baseImageTag, detectEngine, engineMemoryBytes, ensureBaseImage, resourceLimitArgs, sh, shAsync, signalFromExit } from "../lib/containers.ts";
+import { basename, isAbsolute, join, relative, resolve } from "node:path";
+import { findInstanceRoot, loadConfig, loadTask } from "../lib/instance.ts";
+import { attemptImageTag, baseImageTag, cliImageTag, detectEngine, engineMemoryBytes, ensureAttemptImage, ensureBaseImage, ensureCliImage, imageId, resourceLimitArgs, sh, shAsync, signalFromExit } from "../lib/containers.ts";
 import { hashTaskDir } from "../lib/era.ts";
-import { runningMarkerState, writeRunMarker } from "../lib/matrix.ts";
+import { writeRunMarker } from "../lib/matrix.ts";
+import { planMatrix, readRunningMarker } from "../lib/plan.ts";
 import { imageExists, prepareTaskImage, sanitize, type PreparedTask } from "../lib/prepare.ts";
 import {
   PROGRESS_INTERVAL_MS,
@@ -90,7 +88,7 @@ import {
   writeJsonAtomic,
   type StopRequest,
 } from "../lib/progress.ts";
-import { harnessVersion, resolveModel, checkIdentity, subscriptionBlock, trialEnvNames, underlyingModel, type ResolvedModel, type HarnessModel } from "../lib/harness.ts";
+import { harnessVersion, resolveModel, checkIdentity, subscriptionBlock, trialEnvNames, type ResolvedModel, type HarnessModel, type HarnessName } from "../lib/harness.ts";
 import { opencodeConfigContent, trialOperatorConfig } from "../lib/opencode-config.ts";
 import {
   catalogLimits,
@@ -98,12 +96,9 @@ import {
   costPolicy,
   fetchOpenRouterCatalog,
   finalizeCost,
-  priceTokens,
   resolvePrice,
   type Catalog,
-  type Price,
   type ResolvedPrice,
-  type Tokens,
 } from "../lib/pricing.ts";
 import { ATTEMPT_FORMAT_VERSION } from "../schemas/attempt.ts";
 import type { Task } from "../schemas/task.ts";
@@ -127,7 +122,6 @@ interface Options {
   smoke: boolean;
   maxCost: number | null;
   out: string | null;
-  planOut: string | null;
   prepared: boolean;
   engine: string | null;
 }
@@ -144,7 +138,6 @@ function parseArgs(args: string[]): Options | null {
     smoke: false,
     maxCost: null,
     out: null,
-    planOut: null,
     prepared: false,
     engine: null,
   };
@@ -162,7 +155,6 @@ function parseArgs(args: string[]): Options | null {
     else if (arg === "--smoke") opts.smoke = true;
     else if (arg === "--max-cost") opts.maxCost = Number(value());
     else if (arg === "--out") opts.out = resolve(value() ?? "");
-    else if (arg === "--plan-out") opts.planOut = resolve(value() ?? "");
     else if (arg === "--prepared") opts.prepared = true;
     else if (arg === "--engine") opts.engine = value() ?? null;
     else if (arg === "--root") opts.root = resolve(value() ?? "");
@@ -220,8 +212,15 @@ export function detectProviderError(
       return PROVIDER_ERROR_PATTERN.test(`status: ${data?.statusCode ?? ""} ${data?.message ?? ""}`);
     } catch { return false; }
   }
-  // Harnessy JSONL: tylko pola błędów (wynik is_error, turn.failed, error),
-  // nie cała treść — agent czytający kod o rate limitach to nie awaria.
+  return PROVIDER_ERROR_PATTERN.test(cliErrorText(trialDir, log));
+}
+
+/**
+ * Harnessy JSONL: tylko pola błędów (wynik is_error, turn.failed, error,
+ * wynik Antigravity ze statusem ERROR) i ogon stderr, nie cała treść —
+ * agent czytający kod o rate limitach albo logowaniu to nie awaria.
+ */
+function cliErrorText(trialDir: string, log: string): string {
   const errors: string[] = [];
   for (const line of log.split("\n")) {
     if (!line.startsWith("{")) continue;
@@ -230,13 +229,46 @@ export function detectProviderError(
       if (event.type === "result" && event.is_error === true) errors.push(`${String(event.api_error_status ?? "")} ${String(event.result ?? "")}`);
       if (event.type === "turn.failed") errors.push(String((event.error as { message?: unknown } | undefined)?.message ?? ""));
       if (event.type === "error") errors.push(String(event.message ?? ""));
+      const agy = event.event === "result" ? (event.result as { status?: unknown; error?: unknown } | undefined) : undefined;
+      if (agy && agy.status !== "SUCCESS") errors.push(String(agy.error ?? ""));
     } catch {
       // linia nie-JSON — pomijamy
     }
   }
   const stderrPath = join(trialDir, "agent.stderr.log");
   if (existsSync(stderrPath)) errors.push(readFileSync(stderrPath, "utf8").slice(-4000));
-  return PROVIDER_ERROR_PATTERN.test(errors.join("\n").slice(-8000));
+  return errors.join("\n").slice(-8000);
+}
+
+/**
+ * Wzorce odrzuconego logowania, zapisane z prawdziwych CLI w pinowanych
+ * wersjach, uruchomionych bez loginu (2026-12-13):
+ * - Claude Code 2.1.302: wynik is_error "Not logged in · Please run /login",
+ * - Codex 0.163.0: turn.failed "unexpected status 401 Unauthorized: Missing
+ *   bearer or basic authentication in header",
+ * - Antigravity 1.5.30: wynik ERROR "authentication failed or timed out"
+ *   (agy czeka na kod autoryzacji aż do timeoutu próby).
+ * Wygasły token w trakcie biegu nie był obserwowany — wzorzec obejmuje też
+ * typowe komunikaty 401 / authentication_error / wygasłego tokenu.
+ */
+const AUTH_ERROR_PATTERN =
+  /not logged in|please run \/login|authentication (?:failed|interrupted|required)|authentication_error|unauthenticated|\b401\b|unauthorized|invalid (?:api[ _-]?key|x-api-key|bearer|credentials)|(?:oauth |access |refresh )?token (?:has |is )?(?:expired|revoked|invalid)/i;
+
+/**
+ * Odrzucone logowanie (subskrypcja) albo klucz API — awaria środowiska,
+ * nie wynik modelu. Zwraca powód z gotowym następnym krokiem albo null.
+ * Czyta wyłącznie pola błędów CLI, także po timeoucie (agy bez loginu
+ * wisi do końca limitu czasu).
+ */
+export function detectAuthFailure(trialDir: string, spec: HarnessModel): string | null {
+  if (spec.harness === "opencode") return null;
+  const logPath = join(trialDir, "agent.log");
+  const log = existsSync(logPath) ? readFileSync(logPath, "utf8") : "";
+  const hit = cliErrorText(trialDir, log).match(AUTH_ERROR_PATTERN)?.[0];
+  if (!hit) return null;
+  return spec.identity?.auth === "subscription"
+    ? `login rejected by ${spec.harness} ("${hit}"). Run bench login ${spec.harness}, then bench run resume <id>`
+    : `API key rejected by ${spec.harness} ("${hit}"). Check the key in the environment, then bench run resume <id>`;
 }
 
 /** Sekwencje ANSI — OpenCode koloruje log także bez terminala. */
@@ -267,12 +299,22 @@ export function detectHarnessFailure(
   execution: { agent_exit: number; timed_out: boolean } | null,
   spec: HarnessModel,
 ): string | null {
-  if (!execution || execution.timed_out || signalFromExit(execution.agent_exit)) return null;
+  if (!execution) return null;
+  // A rejected login is checked before the timeout exit: agy without a login waits until the time limit.
+  if (execution.agent_exit !== 0 || execution.timed_out) {
+    const auth = detectAuthFailure(trialDir, spec);
+    if (auth) return auth;
+  }
+  if (execution.timed_out || signalFromExit(execution.agent_exit)) return null;
   const logPath = join(trialDir, "agent.log");
   const log = existsSync(logPath) ? readFileSync(logPath, "utf8").replace(ANSI_PATTERN, "") : "";
   if (spec.harness === "opencode") {
     const rejected = log.match(PERMISSION_REJECT_PATTERN)?.[0].trim();
     if (rejected) return `OpenCode odrzucił prośbę o uprawnienie i zakończył sesję ("${rejected.slice(0, 160)}")`;
+  }
+  if (spec.harness === "antigravity") {
+    const metrics = readJsonFile<{ turn_failed?: string }>(join(trialDir, "metrics.json"));
+    if (!metrics || metrics.turn_failed) return "Antigravity CLI failed or returned no result";
   }
   if (execution.agent_exit === 0) return null;
   if (spec.harness === "opencode" && HARNESS_MODEL_ERROR_PATTERN.test(log.slice(-8000))) {
@@ -287,45 +329,6 @@ export function detectHarnessFailure(
   return noTokens(metrics) ? `agent zakończył się kodem ${execution.agent_exit} bez żadnego tokenu (model nie odpowiedział ani razu)` : null;
 }
 
-
-/**
- * Stan prób komórki: `done` = zachowana (attempt.json), `running` =
- * w toku w INNYM procesie `bench attempt` (running.json bez attempt.json,
- * marker nieprzeterminowany). Marker w toku pozwala uruchamiać kilka
- * niezależnych `bench attempt` na tej samej instancji (per model, w tle,
- * na drugiej maszynie ze wspólnym drzewem) bez kolizji o trial-<n>.
- */
-function existingTrials(cellDir: string): Map<number, "done" | "running"> {
-  const found = new Map<number, "done" | "running">();
-  if (!statSync(cellDir, { throwIfNoEntry: false })?.isDirectory()) return found;
-  for (const name of readdirSync(cellDir)) {
-    const match = name.match(/^trial-(\d+)$/);
-    if (!match) continue;
-    const dir = join(cellDir, name);
-    if (existsSync(join(dir, "attempt.json"))) found.set(Number(match[1]), "done");
-    else if (readRunningMarker(dir) === "running") found.set(Number(match[1]), "running");
-  }
-  return found;
-}
-
-/**
- * Marker próby w toku: running.json w katalogu próby, zapisywany PRZED
- * startem kontenera i usuwany po zapisie attempt.json. Przeterminowany
- * (started_at + timeout_s + zapas) = proces zginął bez sprzątania —
- * katalog jest odkładany do trial-<n>.aborted-<stempel>/ przy następnym
- * zajęciu numeru (artefakty częściowe zostają; opłacona praca nie ginie).
- * Marker z tej maszyny, którego proces (pid) nie żyje, też jest
- * przeterminowany — reguła wspólna z bench status (lib/matrix.ts).
- */
-function readRunningMarker(trialDir: string): "running" | "stale" | null {
-  const path = join(trialDir, "running.json");
-  if (!existsSync(path)) return null;
-  try {
-    return runningMarkerState(JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>);
-  } catch {
-    return "stale";
-  }
-}
 
 /** ENOSPC albo EDQUOT (limit tmpfs per użytkownik; Node zgłasza go jako "Unknown system error -122"). */
 export function isDiskFull(err: unknown): boolean {
@@ -355,131 +358,6 @@ function readTrialJson<T = { agent_exit: number; timed_out: boolean; wall_durati
   }
 }
 
-/** Próbka historii kosztu zadania: zachowana próba (metrics.json) albo wynik (results/). */
-export interface CostSample {
-  model: string;
-  /** null = koszt nieznany (cost_source null / brak) — nie wchodzi do median. */
-  cost: number | null;
-  paid: number | null;
-  /** Tokeny z metrics.json (z cache); null = brak (np. result.json nie trzyma cache). */
-  tokens: Tokens | null;
-}
-
-/**
- * Historia kosztu zadania z dysku: zachowane próby (attempts/…/trial-N/
- * metrics.json + model z attempt.json) i wyniki (results/…/result.json)
- * — po jednej próbce na katalog trial-N (próba ma pierwszeństwo przed
- * swoim wynikiem). Próbki odłożone (.superseded/.aborted) pomijane.
- */
-export function costSamples(attemptsDir: string, resultsDir: string, task: string): CostSample[] {
-  const samples = new Map<string, CostSample>();
-  const isDir = (p: string) => statSync(p, { throwIfNoEntry: false })?.isDirectory() ?? false;
-  const read = (p: string): Record<string, unknown> | null => {
-    try {
-      return JSON.parse(readFileSync(p, "utf8")) as Record<string, unknown>;
-    } catch {
-      return null; // nieparsowalny plik nie psuje projekcji
-    }
-  };
-  const trialDirs = (base: string): [string, string][] =>
-    isDir(join(base, task))
-      ? readdirSync(join(base, task)).flatMap((cell) =>
-          isDir(join(base, task, cell))
-            ? readdirSync(join(base, task, cell))
-                .filter((n) => /^trial-\d+$/.test(n))
-                .map((n): [string, string] => [`${cell}/${n}`, join(base, task, cell, n)])
-            : [],
-        )
-      : [];
-  for (const [key, dir] of trialDirs(attemptsDir)) {
-    const attempt = read(join(dir, "attempt.json"));
-    const metrics = read(join(dir, "metrics.json"));
-    if (typeof attempt?.model !== "string" || attempt.quota || !metrics) continue;
-    const tokens = (metrics.tokens ?? null) as Tokens | null;
-    samples.set(key, {
-      model: attempt.model,
-      paid: paid({ ...metrics, billing: attempt.billing ?? metrics.billing }),
-      cost: comparable(metrics),
-      tokens: typeof tokens?.input === "number" && typeof tokens.output === "number" ? tokens : null,
-    });
-  }
-  for (const [key, dir] of trialDirs(resultsDir)) {
-    if (samples.has(key)) continue;
-    const result = read(join(dir, "result.json"));
-    if (typeof result?.model !== "string") continue;
-    // cost_source null = koszt nieznany (cost_usd 0 tylko z kontraktu) —
-    // wliczony zaniżałby projekcję budżetu.
-    samples.set(key, { model: result.model, paid: paid(result), cost: comparable(result), tokens: null });
-  }
-  return [...samples.values()];
-}
-
-/**
- * Prior tokenów próby, gdy zadanie nie ma jeszcze żadnej zachowanej próby
- * z tokenami: rząd wielkości jednej sesji agenta kodującego (~10 min,
- * kilkadziesiąt tur; cache_read dominuje). Tylko do projekcji budżetu —
- * linia planu oznacza go jako SZACUNEK; koszt próby zawsze pochodzi
- * z jej metrics.json.
- */
-export const TOKEN_PRIOR: Required<Tokens> = { input: 100_000, output: 20_000, cache_read: 3_000_000, cache_write: 0 };
-
-export interface TrialProjection {
-  usd: number;
-  /**
-   * history = mediana kosztu tej komórki; estimate = cena modelu × tokeny
-   * (mediana tokenów zachowanych prób zadania albo TOKEN_PRIOR);
-   * other-models = mediana kosztu innych modeli zadania (brak ceny).
-   */
-  basis: "history" | "estimate" | "other-models";
-  /** Opis źródła do linii planu (dla estimate). */
-  note: string;
-}
-
-const median = (values: number[]): number | null => {
-  if (values.length === 0) return null;
-  const sorted = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 ? (sorted[mid] as number) : ((sorted[mid - 1] as number) + (sorted[mid] as number)) / 2;
-};
-
-/**
- * Projekcja kosztu jednej próby komórki: historia tej pary (zadanie ×
- * model) → szacunek z ceny modelu × tokeny → mediana innych modeli
- * zadania → null (brak podstaw).
- */
-export function projectTrialCost(
-  samples: CostSample[],
-  model: string,
-  price: Price | null,
-  otherTasks: CostSample[] = [],
-): TrialProjection | null {
-  const own = median(samples.filter((s) => s.model === model && s.cost !== null).map((s) => s.cost as number));
-  if (own !== null) return { usd: own, basis: "history", note: "" };
-  // Ten sam model na innych zadaniach instancji: modele różnią się zużyciem
-  // tokenów kilkukrotnie, więc tokeny innego modelu (np. jednego smoke'a)
-  // zaniżają szacunek — bierzemy większą z dwóch liczb.
-  const sameModel = otherTasks.filter((s) => s.model === model && s.cost !== null).map((s) => s.cost as number);
-  const crossTask = median(sameModel);
-  if (crossTask !== null) {
-    const tokenBased = price ? projectTrialCost(samples, model, price) : null;
-    if (!tokenBased || crossTask >= tokenBased.usd) {
-      return { usd: crossTask, basis: "estimate", note: `mediana kosztu tego modelu na innych zadaniach (${sameModel.length} prób)` };
-    }
-    return tokenBased;
-  }
-  if (price) {
-    const withTokens = samples.flatMap((s) => (s.tokens ? [s.tokens] : []));
-    if (withTokens.length > 0) {
-      const field = (k: keyof Tokens) => median(withTokens.map((t) => t[k] ?? 0)) ?? 0;
-      const tokens = { input: field("input"), output: field("output"), cache_read: field("cache_read"), cache_write: field("cache_write") };
-      return { usd: priceTokens(tokens, price), basis: "estimate", note: `mediana tokenów ${withTokens.length} zachowanych prób zadania` };
-    }
-    return { usd: priceTokens(TOKEN_PRIOR, price), basis: "estimate", note: "stały prior tokenów (TOKEN_PRIOR, brak prób zadania)" };
-  }
-  const others = median(samples.flatMap((s) => (s.cost !== null ? [s.cost] : [])));
-  return others !== null ? { usd: others, basis: "other-models", note: "" } : null;
-}
-
 /** Do ilu prób "następny krok" wypisuje osobne `bench evaluate --attempt`. */
 const EXPLICIT_EVALUATE_MAX = 3;
 
@@ -492,7 +370,7 @@ const EXPLICIT_EVALUATE_MAX = 3;
  * `bench evaluate --verdict`); smoke idzie wtedy przez sędziego API tylko jako dowód
  * ścieżki oceny — bez zapisu do results/.
  */
-export function nextStepLine(root: string, produced: string[], smoke: boolean, judgeMode: "agent" | "api" = "api"): string {
+export function nextStepLine(root: string, produced: string[], smoke: boolean, judgeMode: "agent" | "subscription" | "api" = "api"): string {
   if (produced.length === 0) return "następny krok: bench status (w tym biegu nie zachowano żadnej próby)";
   const shown = produced.map((dir) => {
     const rel = relative(root, dir);
@@ -513,22 +391,6 @@ export function nextStepLine(root: string, produced: string[], smoke: boolean, j
   return "następny krok: bench evaluate (ocena zachowanych prób → results/)";
 }
 
-/** Plan biegu dla supervisora `bench run` (--plan-out). */
-export interface PlanOut {
-  jobs: Array<{ task: string; model: string; identity: ResolvedModel["identity"]; comparable_usd: number | null; trial: number; timeout_s: number; memory_mb: number | null; projected_usd: number | null }>;
-  projected_usd: number;
-  budget_usd: number | null;
-  /** Próby bez historii kosztu i bez ceny — projekcja ich nie obejmuje. */
-  projection_unknown: number;
-  /** Próby z SZACUNKIEM (brak historii w tej komórce). */
-  estimated_trials: number;
-}
-
-function writePlanOut(path: string, plan: PlanOut): void {
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, JSON.stringify(plan, null, 2) + "\n");
-}
-
 /** Istniejący obraz zadania (--prepared) — start-sha czytany z obrazu; null = trzeba zbudować. */
 function existingTaskImage(engine: string, name: string, task: Task): PreparedTask | null {
   const image = `bench-task-${sanitize(name)}:latest`;
@@ -547,7 +409,7 @@ export async function attemptCommand(args: string[]): Promise<number> {
       [
         "usage: bench attempt [<zadanie> <model>] [--tasks x,y] [--models a,b]",
         "                     [--trials n | --trial-index n] [--force] [--parallel n]",
-        "                     [--smoke] [--max-cost <usd>] [--out <dir>] [--plan-out <plik>] [--prepared]",
+        "                     [--smoke] [--max-cost <usd>] [--out <dir>] [--prepared]",
         "                     [--engine docker|podman] [--root <dir>]",
       ].join("\n"),
     );
@@ -572,84 +434,19 @@ export async function attemptCommand(args: string[]): Promise<number> {
       // Podpowiedź tylko, gdy model wziął się z defaults.models — jawne --models już wskazało.
       console.log(`smoke: 1 próba × ${models[0]}${opts.models ? "" : " (tani model wskaż przez --models)"}`);
     }
-    const allTasks = listTaskNames(root);
-    const taskNames = opts.tasks ?? allTasks;
-    for (const name of taskNames) {
-      if (!allTasks.includes(name)) throw new Error(`nieznane zadanie: ${name}`);
-    }
-    if (taskNames.length === 0) throw new Error("brak zadań do uruchomienia");
-
     const outDir = opts.out ?? join(root, "attempts");
-    const resultsDir = join(root, "results");
     mkdirSync(outDir, { recursive: true });
-
-    const selected = models.map(id => resolveModel(id, config));
-    if (new Set(models.map(id => sanitize(id).toLowerCase())).size !== models.length)
-      throw new Error("Kolizja katalogów modeli — wybierz różne nazwy profili");
-    for (const spec of selected) {
-      if ([".", ".."].includes(sanitize(spec.id)) || (config.model_profiles && !/[:/]/.test(spec.identity.model)))
-        throw new Error(`${spec.id}: nieznany profil modelu`);
-      if (spec.identity.underlying && spec.identity.underlying === underlyingModel(config.judge.model))
-        throw new Error(`${spec.id}: model sędziego jest taki sam jak oceniany`);
-      if (opts.prepared && process.env.BENCH_EXPECTED_MODEL) checkIdentity(spec, JSON.parse(process.env.BENCH_EXPECTED_MODEL));
-      for (const base of [outDir, resultsDir]) {
-        if (!existsSync(base)) continue;
-        for (const task of readdirSync(base)) {
-          const dir = join(base, task, sanitize(spec.id));
-          if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory()) continue;
-          for (const trial of readdirSync(dir).filter(t => /^trial-\d+/.test(t))) {
-            for (const file of ["attempt.json", "running.json", "result.json"]) {
-              const saved = readJsonFile<{ model?: string }>(join(dir, trial, file));
-              if (saved?.model) checkIdentity(spec, saved);
-            }
-          }
-        }
-      }
+    if (opts.prepared && process.env.BENCH_EXPECTED_MODEL) {
+      const expected = JSON.parse(process.env.BENCH_EXPECTED_MODEL);
+      for (const id of models) checkIdentity(resolveModel(id, config), expected);
     }
 
-    // --- plan macierzy: top-up braków, nie re-run opłaconych prób ---
-    interface PlannedCell {
-      task: string;
-      model: string;
-      numbers: number[];
-      skipped: number;
-      running: number;
-    }
-    const plan: PlannedCell[] = [];
-    for (const task of taskNames) {
-      for (const model of models) {
-        const cellDir = join(outDir, task, sanitize(model));
-        const existing = existingTrials(cellDir);
-        let numbers: number[];
-        if (opts.trialIndex !== null) {
-          const state = existing.get(opts.trialIndex);
-          if (state === "running") {
-            throw new Error(`${task} × ${model}: próba trial-${opts.trialIndex} jest W TOKU w innym procesie bench attempt (running.json) — poczekaj albo sprawdź \`bench status\``);
-          }
-          if (state === "done" && !opts.force) {
-            throw new Error(
-              `${task} × ${model}: próba trial-${opts.trialIndex} już istnieje — ` +
-                "zachowane próby nie są nadpisywane; --force odkłada starą do trial-N.superseded-* i wykonuje nową",
-            );
-          }
-          numbers = [opts.trialIndex];
-        } else {
-          // Próby w toku nigdy nie są dublowane — także przy --force.
-          numbers = Array.from({ length: trials }, (_, i) => i + 1).filter((n) => existing.get(n) !== "running" && (opts.force || !existing.has(n)));
-        }
-        const inRange = [...existing.entries()].filter(([n]) => n <= trials);
-        plan.push({
-          task,
-          model,
-          numbers,
-          skipped: opts.force ? 0 : inRange.filter(([, s]) => s === "done").length,
-          running: inRange.filter(([, s]) => s === "running").length,
-        });
-      }
-    }
-    const totalPlanned = plan.reduce((acc, c) => acc + c.numbers.length, 0);
-    const totalSkipped = plan.reduce((acc, c) => acc + c.skipped, 0);
-    const totalRunning = plan.reduce((acc, c) => acc + c.running, 0);
+    // --- plan macierzy: top-up braków, nie re-run opłaconych prób (lib/plan.ts) ---
+    const matrix = planMatrix(root, config, {
+      tasks: opts.tasks, models, trials, trialIndex: opts.trialIndex, force: opts.force, outDir,
+    });
+    const { taskNames, cells: plan } = matrix;
+    const { planned: totalPlanned, skipped: totalSkipped, running: totalRunning } = matrix;
     if (totalSkipped > 0) {
       console.log(`plan:   ${totalSkipped} zachowanych prób już na dysku — doganiam tylko braki (--force wymusza re-run)`);
     }
@@ -658,7 +455,6 @@ export async function attemptCommand(args: string[]): Promise<number> {
     }
     if (totalPlanned === 0) {
       console.log("bench attempt: wszystkie zaplanowane próby już zachowane lub w toku — nic do zrobienia");
-      if (opts.planOut) writePlanOut(opts.planOut, { jobs: [], projected_usd: 0, budget_usd: opts.maxCost ?? config.defaults.max_cost_usd ?? null, projection_unknown: 0, estimated_trials: 0 });
       return 0;
     }
 
@@ -670,37 +466,15 @@ export async function attemptCommand(args: string[]): Promise<number> {
     for (const model of new Set(plan.filter((c) => c.numbers.length > 0).map((c) => c.model))) {
       const spec = resolveModel(model, config);
       const block = subscriptionBlock(spec);
-      if (block && !opts.planOut) throw new Error(block);
-      if (block) console.warn(block);
+      if (block) throw new Error(block);
       operatorConfigs.set(model, trialOperatorConfig(spec, process.env.OPENCODE_CONFIG_CONTENT));
       harnessSpecs.set(model, spec);
     }
-    // Historia kosztu per zadanie (zachowane próby + results/) — do projekcji;
-    // komórka bez własnej historii potrzebuje ceny modelu (szacunek), także
-    // dla harnessu raportującego koszt sam (OpenCode).
-    const samplesByTask = new Map<string, CostSample[]>();
-    for (const cell of plan) {
-      if (cell.numbers.length > 0 && !samplesByTask.has(cell.task)) samplesByTask.set(cell.task, costSamples(outDir, resultsDir, cell.task));
-    }
-    // Historia innych zadań instancji — szacunek dla modelu nowego w zadaniu.
-    const otherTaskSamples = (task: string): CostSample[] => {
-      const dirs = [join(outDir), resultsDir].filter((d) => existsSync(d));
-      const names = new Set(dirs.flatMap((d) => readdirSync(d, { withFileTypes: true }).filter((e) => e.isDirectory() && !e.name.startsWith(".")).map((e) => e.name)));
-      names.delete(task);
-      return [...names].flatMap(n => {
-        if (!samplesByTask.has(n)) samplesByTask.set(n, costSamples(outDir, resultsDir, n));
-        return samplesByTask.get(n)!;
-      });
-    };
-    const lacksHistory = (cell: { task: string; model: string }) =>
-      !(samplesByTask.get(cell.task) ?? []).some((s) => s.model === cell.model && s.paid !== null);
-    const estimateModels = new Set(plan.filter((c) => c.numbers.length > 0 && lacksHistory(c)).map((c) => c.model));
-    // OpenCode dostaje ceny od runnera (deklaracja modeli niżej), więc katalog
-    // jest potrzebny każdemu modelowi bez pricing w configu. --plan-out to sama
-    // projekcja: tam wystarcza katalog dla modeli, które go potrzebują do szacunku.
-    const needsCatalog = [...harnessSpecs.values()].some(
-      (s) => (costPolicy(s) !== "harness" || estimateModels.has(s.id) || !opts.planOut) && !config.pricing?.[s.id] && !config.pricing?.[s.identity.model],
-    );
+    const budget = opts.maxCost ?? config.defaults.max_cost_usd ?? null;
+    const engine = detectEngine(opts.engine);
+    checkSubscriptions(engine, [...harnessSpecs.values()]);
+    // Catalog prices convert observed usage to comparable cost after execution.
+    const needsCatalog = [...harnessSpecs.values()].some(s => !config.pricing?.[s.id] && !config.pricing?.[s.identity.model]);
     let catalog: Catalog | null = null;
     let catalogError: string | null = null;
     if (needsCatalog) {
@@ -711,14 +485,13 @@ export async function attemptCommand(args: string[]): Promise<number> {
       }
     }
     const prices = new Map<string, ResolvedPrice | null>();
-    /** Ceny tylko do szacunku projekcji (harness z własnym kosztem, komórka bez historii). */
-    const estimatePrices = new Map<string, ResolvedPrice | null>();
+    const openCodePrices = new Map<string, ResolvedPrice | null>();
     for (const spec of harnessSpecs.values()) {
       const policy = costPolicy(spec);
       if (policy === "harness") {
         const price = resolvePrice(spec, config, catalog);
-        if (!price && !opts.planOut) console.warn(`warn: ${spec.id}: brak ceny OpenCode, sprawdź pricing`);
-        estimatePrices.set(spec.id, price);
+        if (!price) console.warn(`warn: ${spec.id}: brak ceny OpenCode, sprawdź pricing`);
+        openCodePrices.set(spec.id, price);
         continue;
       }
       const price = resolvePrice(spec, config, catalog);
@@ -744,85 +517,6 @@ export async function attemptCommand(args: string[]): Promise<number> {
       }
     }
 
-    // --- projekcja kosztu + sufit budżetu na cały bieg macierzy ---
-    // Komórka bez historii kosztu dostaje SZACUNEK z ceny modelu × tokeny,
-    // żeby budżet działał już przy pierwszym pomiarze.
-    const budget = opts.maxCost ?? config.defaults.max_cost_usd ?? null;
-    let projectedTotal = 0;
-    let estimatedTotal = 0;
-    let estimatedTrials = 0;
-    let projectionUnknown = 0;
-    const comparableUsd = new Map<string, number | null>();
-    const perTrialUsd = new Map<string, number | null>();
-    for (const cell of plan) {
-      if (cell.numbers.length === 0) continue;
-      const price = prices.get(cell.model) ?? estimatePrices.get(cell.model) ?? null;
-      const history = samplesByTask.get(cell.task) ?? [];
-      const other = otherTaskSamples(cell.task);
-      const equivalent = projectTrialCost(history, cell.model, price, other);
-      const paidHistory = (rows: CostSample[]) => rows.map(s => ({ ...s, cost: s.model === cell.model ? s.paid : null }));
-      const perTrial = projectTrialCost(paidHistory(history), cell.model, price, paidHistory(other));
-      comparableUsd.set(`${cell.task}\0${cell.model}`, equivalent?.usd ?? null);
-      if (harnessSpecs.get(cell.model)?.identity.auth === "subscription") {
-        perTrialUsd.set(`${cell.task}\0${cell.model}`, 0);
-        console.log(`plan:   ${cell.model} subscription — $0 przy pełnym pokryciu, ekwiwalent API ${equivalent?.usd ?? "?"} USD`);
-        continue;
-      }
-      perTrialUsd.set(`${cell.task}\0${cell.model}`, perTrial?.usd ?? null);
-      if (perTrial === null) {
-        projectionUnknown += cell.numbers.length;
-        continue;
-      }
-      projectedTotal += perTrial.usd * cell.numbers.length;
-      if (perTrial.basis === "estimate") {
-        estimatedTotal += perTrial.usd * cell.numbers.length;
-        estimatedTrials += cell.numbers.length;
-        console.log(
-          `plan:   SZACUNEK ${cell.task} × ${cell.model}: ~$${perTrial.usd.toFixed(2)}/próbę ` +
-            `(brak historii kosztu w tym zadaniu; ${perTrial.note.startsWith("mediana kosztu") ? perTrial.note : `cena ${price?.source ?? "?"} × ${perTrial.note}`})`,
-        );
-      }
-    }
-    const projectionNote = [
-      estimatedTrials > 0
-        ? ` (w tym ~$${estimatedTotal.toFixed(2)} SZACUNKU dla ${estimatedTrials} prób bez historii w tym zadaniu — modele różnią się zużyciem tokenów kilkukrotnie, realny koszt bywa 2–5× wyższy; twardym sufitem jest budżet biegu)`
-        : "",
-      projectionUnknown > 0 ? ` + ${projectionUnknown} prób bez historii kosztu i bez ceny modelu (projekcja niepełna)` : "",
-    ].join("");
-    console.log(
-      `plan:   ${totalPlanned} prób do wykonania; projekcja kosztu ~$${projectedTotal.toFixed(2)}${projectionNote}` +
-        (budget !== null ? `; budżet biegu: $${budget}` : "; budżet biegu: brak (ustaw defaults.max_cost_usd)"),
-    );
-    if (budget !== null && projectedTotal > budget) {
-      console.error(
-        `warn:   projekcja ($${projectedTotal.toFixed(2)}) przekracza budżet biegu ($${budget}) — ` +
-          "runner przerwie zlecanie prób po przekroczeniu sumy kosztów; zawęź macierz albo podnieś budżet świadomie",
-      );
-    }
-
-    if (opts.planOut) {
-      const jobs = plan.flatMap((cell) => {
-        const task = loadTask(root, cell.task);
-        return cell.numbers.map((trial) => ({
-          task: cell.task,
-          model: cell.model,
-          identity: harnessSpecs.get(cell.model)!.identity,
-          comparable_usd: comparableUsd.get(`${cell.task}\0${cell.model}`) ?? null,
-          trial,
-          timeout_s: task.timeout_s,
-          memory_mb: task.memory_mb ?? config.resources.memory_mb ?? null,
-          projected_usd: perTrialUsd.get(`${cell.task}\0${cell.model}`) ?? null,
-        }));
-      });
-      writePlanOut(opts.planOut, { jobs, projected_usd: projectedTotal, budget_usd: budget, projection_unknown: projectionUnknown, estimated_trials: estimatedTrials });
-      return 0;
-    }
-
-    if (!(opts.prepared && process.env.BENCH_EXPECTED_MODEL) && budget !== null && (projectionUnknown || projectedTotal > budget)) {
-      console.error("budget: koszt nieznany lub projekcja przekracza budżet");
-      return 3;
-    }
-    const engine = detectEngine(opts.engine);
     console.log(`bench attempt: macierz ${models.length} model(i) × ${taskNames.length} zadań → ${outDir} (engine: ${engine})`);
 
     writeRunMarker(outDir, { tasks: taskNames, models });
@@ -847,13 +541,33 @@ export async function attemptCommand(args: string[]): Promise<number> {
       taskHashes.set(name, hashTaskDir(join(root, "tasks", name)));
     }
 
+    // Attempt image = task image + the one CLI this model runs on. Only the
+    // CLIs of this matrix are built; guards keep using the CLI-free task image.
+    const cliImages = new Map<HarnessName, string>();
+    const attemptImages = new Map<string, string>();
+    const attemptImage = (taskImage: string, harness: HarnessName): string => {
+      const key = `${taskImage}\0${harness}`;
+      let image = attemptImages.get(key);
+      if (!image) {
+        let cli = cliImages.get(harness);
+        if (!cli) {
+          cli = opts.prepared && imageExists(engine, cliImageTag(root, harness)) ? cliImageTag(root, harness) : ensureCliImage(engine, root, harness);
+          cliImages.set(harness, cli);
+        }
+        const tag = attemptImageTag(taskImage, harness);
+        image = opts.prepared && imageExists(engine, tag) ? tag : ensureAttemptImage(engine, taskImage, cli, harness);
+        attemptImages.set(key, image);
+      }
+      return image;
+    };
+
     // --- próby: pool --parallel, bez sieci do repo ---
     const trialConfigs = new Map<string, string>();
     for (const spec of harnessSpecs.values()) {
       if (spec.harness !== "opencode") continue;
       const operator = operatorConfigs.get(spec.id);
       const declaration = opencodeConfigContent([{
-        spec, price: estimatePrices.get(spec.id) ?? null, limits: catalogLimits(spec, catalog),
+        spec, price: openCodePrices.get(spec.id) ?? null, limits: catalogLimits(spec, catalog),
       }], operator);
       if (declaration.warning) console.warn(declaration.warning);
       const content = declaration.content ?? operator;
@@ -871,6 +585,8 @@ export async function attemptCommand(args: string[]): Promise<number> {
       name: string;
       task: Task;
       image: string;
+      /** Task image + CLI: what the attempt container runs on. */
+      runImage: string;
       startSha: string;
       model: string;
       harness: ResolvedModel;
@@ -887,11 +603,13 @@ export async function attemptCommand(args: string[]): Promise<number> {
       const memoryMb = task.memory_mb ?? config.resources.memory_mb ?? null;
       const limitArgs = resourceLimitArgs(memoryMb, config.resources.pids_limit ?? null);
       for (const trial of cell.numbers) {
-        specs.push({ name: cell.task, task, image, startSha, model: cell.model, harness: harnessSpecs.get(cell.model)!, trial, memoryMb, limitArgs });
+        const harness = harnessSpecs.get(cell.model)!;
+        specs.push({ name: cell.task, task, image, runImage: attemptImage(image, harness.harness), startSha, model: cell.model, harness, trial, memoryMb, limitArgs });
       }
     }
 
-    const parallel = Math.min(opts.parallel ?? config.defaults.parallel, specs.length);
+    const parallel = specs.some(s => s.harness.identity.auth === "subscription")
+      ? 1 : Math.min(opts.parallel ?? config.defaults.parallel, specs.length);
     if (parallel > 1) {
       console.log(`parallel: pool ${parallel} równoczesnych prób`);
       // Sufit per kontener to nie rezerwacja, ale równoczesne piki pamięci
@@ -907,7 +625,7 @@ export async function attemptCommand(args: string[]): Promise<number> {
       }
     }
 
-    const runTrial = async ({ name, task, image, startSha, model, harness, trial, memoryMb, limitArgs }: TrialSpec) => {
+    const runTrial = async ({ name, task, image, runImage, startSha, model, harness, trial, memoryMb, limitArgs }: TrialSpec) => {
       const trialDir = join(outDir, name, sanitize(model), `trial-${trial}`);
       const envArgs = trialEnvNames(harness).flatMap(name => ["-e", name]);
       const content = trialConfigs.get(model);
@@ -1020,8 +738,9 @@ export async function attemptCommand(args: string[]): Promise<number> {
             `${trialDir}:/bench/out`,
             ...limitArgs,
             ...envArgs,
+            ...subscriptionArgs(harness),
             ...(trialEnv ? ["-e", "OPENCODE_CONFIG_CONTENT"] : []),
-            image,
+            runImage,
             "/bench/trial.sh",
             String(task.timeout_s),
             harness.harness,
@@ -1056,7 +775,9 @@ export async function attemptCommand(args: string[]): Promise<number> {
           );
           break;
         }
-        if ((providerError || harnessFailure || signal) && attempts === 1) {
+        // A rejected login will not fix itself: no retry (for agy it would be a second full timeout).
+        const authRejected = harnessFailure !== null && detectAuthFailure(trialDir, harness) !== null;
+        if ((providerError || harnessFailure || signal) && attempts === 1 && !authRejected) {
           const kind = providerError ? "provider-error" : harnessFailure ? "harness-error" : "signal-kill";
           const archive = join(trialDir, `${kind}-attempt-${attempts}`);
           mkdirSync(archive);
@@ -1177,7 +898,7 @@ export async function attemptCommand(args: string[]): Promise<number> {
             model,
             identity: harness.identity,
             ...billingFields(metrics, harness.identity.auth),
-            harness: { name: harness.harness, version: harnessVersion(root, harness.harness), route: harness.route },
+            harness: { name: harness.harness, version: harnessVersion(root, harness.harness), route: harness.route, image_id: imageId(engine, cliImages.get(harness.harness) ?? "") },
             context_files: contextFiles === null ? null : { present: contextFiles, policy: config.defaults.context_files },
             trial,
             image,
@@ -1215,7 +936,7 @@ export async function attemptCommand(args: string[]): Promise<number> {
       // biegnące kończą się normalnie).
       if (budget !== null) {
         const charge = paid(metrics);
-        if (charge === null) {
+        if (charge === null && harness.identity.auth !== "subscription") {
           console.error("budget: koszt próby nieznany — wstrzymuję kolejne próby");
           overBudget = true;
         }
@@ -1265,7 +986,7 @@ export async function attemptCommand(args: string[]): Promise<number> {
     // dopiero, gdy budżet realnie pominął zaplanowane próby.
     const skippedByBudget = diskFull ? 0 : specs.length - nextSpec;
     const skippedByDisk = diskFull ? specs.length - nextSpec : 0;
-    const budgetNote = budget !== null ? `, koszt prób $${spentUsd.toFixed(4)}/$${budget}` : "";
+    const budgetNote = specs.every(s => s.harness.identity.auth === "subscription") ? ", użycie subskrypcji" : budget !== null ? `, koszt prób $${spentUsd.toFixed(4)}/$${budget}` : "";
     const killNote =
       (resourceKills
         ? ` (${resourceKills} prób ZABITYCH sygnałem — nieinterpretowalne, wyłączone z oceny; diagnostyka w signal.json, próby do powtórzenia po naprawie zasobów)`

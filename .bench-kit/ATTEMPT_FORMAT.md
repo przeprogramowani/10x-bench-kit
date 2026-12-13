@@ -26,7 +26,7 @@ szacunek (`estimate`), pomiar (`metered`) lub potwierdzone pokrycie
 (`covered`). Jawne `null` zachowuje niewiadomą. Dla starszych danych API
 wydatek odpowiada znanemu kosztowi. Sędzia ma osobne `judge_cost_usd`.
 
-Obsługa subskrypcji pozostaje zablokowana przed wykonaniem. Kontrakt
+Próby subskrypcyjne bez potwierdzenia kwoty mają `paid_usd: null`. Kontrakt
 kolejki przewiduje potwierdzone przerwanie `quota` z UUID wykonania,
 kontem, oknami resetu, czasem i wydatkiem. Archiwum
 `trial-N.quota-<UUID>` zachowuje częściową pracę poza oceną i historią
@@ -162,13 +162,23 @@ i nie jest częścią kontraktu próby.
   nie daje wiarygodnego kosztu, runner wycenia tokeny i zapisuje źródło
   (`cost_source`, `pricing_usd_per_mtok`). `"incomplete": true` =
   brak danych — wartości nigdy nie są wymyślane.
-- **Harness**: `attempt.json.harness` = `{name, version, route}` — CLI
-  agenta, jego pinowana wersja (`docker/<harness>.version`) i routing
-  dostawcy (`native` / `openrouter`). Id modelu niesie harness jako
+- **Harness**: `attempt.json.harness` = `{name, version, route,
+  image_id?}` — CLI agenta, jego pinowana wersja
+  (`docker/<harness>.version`; Antigravity: `docker/antigravity.pin.json`),
+  routing dostawcy (`native` / `openrouter`) i opcjonalnie `image_id` —
+  id obrazu CLI (`bench-cli-<nazwa>:…`), z którego pochodzi katalog CLI
+  w obrazie próby. Brak `image_id` = próba sprzed obrazów per CLI. Id modelu niesie harness jako
   prefiks (`claude-code:…`, `codex:…`; bez prefiksu = OpenCode), więc
   ten sam model w innym CLI to osobna komórka macierzy. Brak pola =
   próba sprzed harnessów (OpenCode). Pole jest addytywne — `format`
   pozostaje `1`.
+- **Obraz**: `attempt.json.image` = tag obrazu zadania
+  (`bench-task-<zadanie>:latest`, bez CLI agenta) — na nim działają
+  guardy i `bench shell`. Kontener próby startuje z obrazu
+  `bench-attempt-<zadanie>-<cli>:latest` (obraz zadania + katalog CLI
+  `/opt/bench/cli/<nazwa>`), którego tag nie jest zapisywany; CLI
+  identyfikuje `harness.image_id`. W próbach sprzed obrazów per CLI
+  `image` wskazuje obraz zadania, który zawierał wszystkie CLI.
 - Opcjonalne pola formatu 1 w `attempt.json` obejmują identyfikator
   obrazu środowiska `environment_id`, czas bez zmiany aktywności
   przy ostatnim odczycie pulsu `idle_s` (null przy braku danych)

@@ -19,11 +19,21 @@ Zawartość:
   `backlog` / `changes` / `shell` /
   `validate` / `report` / `leaderboard` / `assert` / `judge` /
   `calibrate` / `doctor`); schematy kontraktów w `runner/src/schemas/`.
-- `docker/` — bazowy Dockerfile obrazu próby z trzema harnessami
-  w pinowanych wersjach (`opencode.version`, `claude-code.version`,
-  `codex.version` — wersje są w tagu obrazu `bench-base:oc…-cc…-cx…`),
-  adaptery metryk per harness (`metrics-adapter/`), skrypty cyklu próby
-  i oceny.
+- `docker/` — `Dockerfile` obrazu bazowego `bench-base:<hash wejść>`
+  (OS, Node, Git, skrypty cyklu próby i oceny; bez żadnego CLI agenta),
+  obrazy CLI agentów budowane na nim (`cli.Dockerfile` dla OpenCode,
+  Claude Code i Codexa; `cli-antigravity.Dockerfile`) z pinami wersji
+  (`opencode.version`, `claude-code.version`, `codex.version`,
+  `antigravity.pin.json` z wersją, buildem i sha512), adaptery metryk
+  per harness (`metrics-adapter/`). Każde CLI to osobny obraz
+  `bench-cli-<nazwa>:<wersja>-<hash>` z jednym katalogiem
+  `/opt/bench/cli/<nazwa>` (`shim/<bin>` w PATH; CLI będące skryptem
+  Node startuje na Node obrazu bazowego, po ścieżce absolutnej). Obraz
+  zadania `bench-task-<zadanie>` nie ma CLI — na nim działają guardy;
+  próba działa na `bench-attempt-<zadanie>-<cli>` = obraz zadania +
+  jeden `COPY --from` katalogu CLI. Budowane są tylko CLI potrzebne
+  w danym biegu, więc bump pinu jednego CLI przebudowuje tylko jego
+  obraz i obrazy prób, a wyniki guardów zostają świeże.
 - `workflows/` — workflows GitHub Actions instancji (GHA = zwykłe CI/CD,
   NIE wykonanie prób): `readiness` (spójność instancji on push),
   `leaderboard` (statyczny build dashboardu z `results/` po commicie

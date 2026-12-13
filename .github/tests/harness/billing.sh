@@ -2,11 +2,15 @@
 # No host credentials, state or external network. OAuth here means a fake bearer.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
-pin() { cat ".bench-kit/docker/$1.version"; }
-image="bench-base:oc$(pin opencode)-cc$(pin claude-code)-cx$(pin codex)"
+# Each route runs on the image of its own CLI (built by the runner when missing).
+cli_image() { node --input-type=module -e 'import {detectEngine, ensureCliImage} from "./.bench-kit/runner/src/lib/containers.ts"; console.log(ensureCliImage(detectEngine(null), process.cwd(), process.argv[1]))' "$1"; }
+claude_image=$(cli_image claude-code)
+codex_image=$(cli_image codex)
 for route in claude-key claude-oauth codex-key; do
   cases=(0 30000)
   if [[ $route == claude-oauth ]]; then cases+=(401 429); fi
+  image=$claude_image
+  if [[ $route == codex-key ]]; then image=$codex_image; fi
   for delay in "${cases[@]}"; do
     echo "$route delay=$delay"
     docker run --rm --network none --entrypoint bash \

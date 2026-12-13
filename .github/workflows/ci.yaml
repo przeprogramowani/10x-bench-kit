@@ -10,8 +10,8 @@
 # template'u na BIEŻĄCYM commicie (przed tagiem), więc materializacja to
 # kopia working tree — dokładnie to, co init robi z pobranym tagiem.
 #
-# Wymagany sekret: OPENROUTER_API_KEY (model próbny + sędzia). Job e2e
-# nie rusza na PR-ach z forków (sekrety niedostępne) — wtedy tylko check.
+# Płatny test wymaga jawnego potwierdzenia w workflow_dispatch oraz
+# sekretu OPENROUTER_API_KEY. Zwykłe CI używa wyłącznie testów offline.
 
 name: ci
 
@@ -20,6 +20,11 @@ on:
     branches: [master]
   pull_request:
   workflow_dispatch:
+    inputs:
+      paid_e2e:
+        description: "Confirm one paid OpenRouter demo attempt and its judge"
+        type: boolean
+        default: false
 
 jobs:
   check:
@@ -56,12 +61,16 @@ jobs:
           WORKDIR /workspace
           DOCKER
           BENCH_TEST_IMAGE=bench-proof:ci node --test .github/tests/proof.docker.mjs
+      - name: Subscription attempts and judges (offline fixtures)
+        run: |
+          image=$(node --input-type=module -e 'import {ensureKitImage} from "./.bench-kit/runner/src/lib/containers.ts"; console.log(ensureKitImage("docker", process.cwd()))')
+          bash .github/tests/harness/subscriptions.sh "$image"
       - name: bench validate --offline (template z placeholderami)
         run: npm run bench --prefix .bench-kit/runner --silent -- validate --offline --root "$GITHUB_WORKSPACE"
 
   e2e:
     needs: check
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name == 'workflow_dispatch' && inputs.paid_e2e
     runs-on: ubuntu-latest
     env:
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
@@ -110,20 +119,17 @@ jobs:
           printf '\nmodel_profiles:\n  ci-api: { model: "%s", auth: api_key }\n' "$TRIAL_MODEL" >> bench.config.yaml
           subst "\"0000000000000000000000000000000000000000\"" "\"$BASE_REPO_PIN\"" tasks/demo-hello-bench/task.yaml
       - run: npm ci --prefix "$INSTANCE/.bench-kit/runner"
-      - name: bench validate (pełne, z siecią)
-        run: npm run bench --prefix "$INSTANCE/.bench-kit/runner" --silent -- validate --root "$INSTANCE"
-      - name: bench run --foreground (demo × 1 próba → zachowana próba → ocena) + bramka kontraktu
-        # Cała ścieżka `bench run`: plan + bramka budżetu, supervisor,
-        # obraz raz na bieg, proces `bench attempt --prepared` na próbę,
-        # puls, `bench evaluate --attempt` zaraz po próbie.
-        # Bramka NIE gatuje na ocenie sędziego — patrz nagłówek
-        # .github/scripts/e2e-gate.mjs. Gatujemy na kontrakcie potoku
-        # i na deterministycznym guardzie static, żeby czerwień CI
-        # znaczyła "potok się zepsuł", a nie "sędzia miał gorszy dzień".
+      - name: Confirmed demo attempt and judge
         run: |
-          npm run bench --prefix "$INSTANCE/.bench-kit/runner" --silent -- run \
-            --root "$INSTANCE" --foreground --tasks demo-hello-bench --models ci-api \
-            --trials 1
+          args=(--root "$INSTANCE" --foreground --tasks demo-hello-bench --models ci-api --trials 1)
+          bench=(npm run bench --prefix "$INSTANCE/.bench-kit/runner" --silent -- run)
+          # Punkt kontrolny: --json daje jeden obiekt na stdout, kod 10 = READY, czeka na --confirm.
+          status=0
+          "${bench[@]}" "${args[@]}" --json > "$RUNNER_TEMP/checkpoint.json" || status=$?
+          cat "$RUNNER_TEMP/checkpoint.json"
+          [ "$status" -eq 10 ] || { echo "bench run: oczekiwano READY (kod 10), jest kod $status"; exit 1; }
+          code=$(jq -er 'select(.status == "ready") | .code' "$RUNNER_TEMP/checkpoint.json")
+          "${bench[@]}" "${args[@]}" --confirm "$code"
           ATTEMPT=$(find "$INSTANCE/attempts" -name attempt.json -not -path '*/.runs/*' | head -1)
           [ -n "$ATTEMPT" ] || { echo "brak attempt.json — kontrakt zachowanej próby zerwany"; exit 1; }
           [ -d "$(dirname "$ATTEMPT")/workspace" ] || { echo "brak workspace/ w zachowanej próbie"; exit 1; }

@@ -1,8 +1,11 @@
+import { createHash } from "node:crypto";
+import { createInterface } from "node:readline/promises";
 import { proveTask } from "../lib/proof.ts";
 import { exclusion } from "../lib/eligibility.ts";
 import { archiveInterruption, priorInterruptions, quotaWait, Interruption } from "../lib/quota.ts";
 import { paid, comparable } from "../lib/billing.ts";
-import { resolveModel, checkIdentity, subscriptionBlock } from "../lib/harness.ts";
+import { checkSubscriptions, subscriptionLoginBlockers } from "../lib/subscription.ts";
+import { requiredKeysFor, subscriptionJudge, resolveModel, checkIdentity, subscriptionBlock } from "../lib/harness.ts";
 /**
  * bench run — bieg macierzy pod nadzorem: kolejka na dysku, supervisor
  * w tle, jeden proces-dziecko na próbę, ocena każdej próby zaraz po niej.
@@ -10,19 +13,30 @@ import { resolveModel, checkIdentity, subscriptionBlock } from "../lib/harness.t
  *   bench run [--tasks x,y] [--models a,b] [--trials n] [--parallel n]
  *             [--eval-parallel n] [--max-cost <usd>] [--no-evaluate] [--no-breaker]
  *             [--no-funds-check]
- *             [--foreground] [--dry-run] [--engine docker|podman] [--root <dir>]
+ *             [--foreground] [--confirm <code>] [--json] [--engine docker|podman] [--root <dir>]
  *   bench run status [<id>] [--json] [--watch [--interval <s>]]
  *   bench run list
  *   bench run pause|resume|cancel [<id>]
  *
- * Start: plan i projekcja kosztu (`bench attempt --plan-out`), bramka
- * budżetu PRZED wydaniem pieniędzy (projekcja > budżet = odmowa), potem
- * supervisor odłączony od terminala — komenda wraca od razu z id biegu.
- * Druga bramka: środki u dostawcy (lib/funds.ts — limit klucza i kredyty
- * konta OpenRouter) mniejsze niż projekcja = odmowa (kod 3), bo bieg
- * urwałby się w połowie na HTTP 402; `--no-funds-check` ją pomija.
- * `--dry-run` kończy na planie i projekcji: nic nie startuje, nic nie
- * kosztuje; kod 0, gdy bieg zmieściłby się w budżecie, 3, gdy nie.
+ * Start: brakujące próby (lib/plan.ts), dostęp do modeli, środki OpenRouter
+ * i dowody zadań. Jedno przejście zbiera WSZYSTKIE blokady (klucze, loginy,
+ * silnik, środki, dowody), żeby naprawić je w jednej rundzie. Przed startem
+ * wymagane jest potwierdzenie gotowej macierzy: w terminalu pytanie [y/N],
+ * bez terminala (albo z --json) kod do ponowienia z `--confirm <kod>`.
+ *
+ * `--json` = jeden obiekt JSON na stdout (reszta na stderr):
+ *   { status: "ready" | "not_ready" | "started" | "nothing_to_do",
+ *     attempts, tasks, models: [{ id, model, auth }], judge: { model, mode } | null,
+ *     budget_usd, subscription, funds, warnings: [..],
+ *     blockers: [{ kind: plan|key|login|engine|funds|proof|confirm, message }],
+ *     code (ready/started), run_id (started) }
+ *
+ * Kody wyjścia startu:
+ *   0  bieg wystartował (w tle) albo nic do zrobienia,
+ *   1  NOT READY (blokady) albo błąd,
+ *   2  złe argumenty,
+ *   3  NOT READY, a wśród blokad są środki OpenRouter,
+ *   10 READY — czeka na potwierdzenie: ponów z `--confirm <kod>`.
  *
  * Supervisor (lib/queue.ts — stan w attempts/.runs/<id>/):
  * - obrazy (bazowy + zadań) budowane RAZ na bieg; próby biorą gotowe
@@ -50,14 +64,14 @@ import { resolveModel, checkIdentity, subscriptionBlock } from "../lib/harness.t
  * (zachowane próby → ocena, żywe markery → obserwacja, reszta → kolejka).
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { closeSync, existsSync, openSync, rmSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, statSync } from "node:fs";
 import { hostname } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { findInstanceRoot, loadConfig, loadTask } from "../lib/instance.ts";
-import { detectEngine, engineMemoryBytes, ensureBaseImage, sh } from "../lib/containers.ts";
+import { cliImageTag, detectEngine, engineMemoryBytes, ensureAttemptImage, ensureBaseImage, ensureCliImage, sh } from "../lib/containers.ts";
 import { prepareTaskImage, sanitize } from "../lib/prepare.ts";
-import { readJson, refreshRunMarker, runningMarkerState, writeRunMarker } from "../lib/matrix.ts";
+import { currentEvalEra, readJson, refreshRunMarker, runningMarkerState, writeRunMarker } from "../lib/matrix.ts";
 import { QUIET_HEARTBEAT_S, heartbeatAgeS, readProgress, requestStop } from "../lib/progress.ts";
 import {
   ACTIVE_PHASES,
@@ -86,8 +100,8 @@ import {
   type RunState,
   type RunStatus,
 } from "../lib/queue.ts";
-import type { PlanOut } from "./attempt.ts";
-import { fundsVerdict, openRouterFunds, openRouterProjection, type FundsVerdict } from "../lib/funds.ts";
+import { planRun } from "../lib/plan.ts";
+import { fundsVerdict, openRouterFunds, usesOpenRouter, type FundsVerdict } from "../lib/funds.ts";
 
 const TICK_MS = 2_000;
 /** Pamięć maszyny silnika próbkujemy rzadziej niż tick — `stats` trwa sekundy. */
@@ -110,15 +124,17 @@ interface StartOptions {
   breaker: boolean;
   fundsCheck: boolean;
   foreground: boolean;
-  dryRun: boolean;
+  confirm: string | null;
+  json: boolean;
   engine: string | null;
   supervise: string | null;
 }
 
 const USAGE = [
   "usage: bench run [--tasks x,y] [--models a,b] [--trials n] [--parallel n] [--eval-parallel n]",
-  "                 [--max-cost <usd>] [--no-evaluate] [--no-breaker] [--no-funds-check] [--foreground] [--dry-run]",
-  "                 [--engine docker|podman] [--root <dir>]",
+  "                 [--max-cost <usd>] [--no-evaluate] [--no-breaker] [--no-funds-check] [--foreground] [--confirm <code>]",
+  "                 [--json] [--engine docker|podman] [--root <dir>]",
+  "         exit: 0 started or nothing to do, 1 not ready, 3 not ready: funds among the blockers, 10 ready: awaiting --confirm <code>",
   "       bench run status [<id>] [--json] [--watch [--interval <s>]] [--root <dir>]",
   "       bench run list [--root <dir>]",
   "       bench run pause|resume|cancel [<id>] [--root <dir>]",
@@ -142,7 +158,8 @@ function parseStart(args: string[]): StartOptions | null {
     breaker: true,
     fundsCheck: true,
     foreground: false,
-    dryRun: false,
+    confirm: null,
+    json: false,
     engine: null,
     supervise: null,
   };
@@ -159,7 +176,8 @@ function parseStart(args: string[]): StartOptions | null {
     else if (arg === "--no-breaker") opts.breaker = false;
     else if (arg === "--no-funds-check") opts.fundsCheck = false;
     else if (arg === "--foreground") opts.foreground = true;
-    else if (arg === "--dry-run") opts.dryRun = true;
+    else if (arg === "--confirm") opts.confirm = value() ?? "";
+    else if (arg === "--json") opts.json = true;
     else if (arg === "--engine") opts.engine = value() ?? null;
     else if (arg === "--root") opts.root = resolve(value() ?? "");
     else if (arg === "--supervise") opts.supervise = value() ?? null;
@@ -190,74 +208,190 @@ export async function runCommand(args: string[]): Promise<number> {
     if (opts.supervise) return await supervise(root, opts.supervise);
     return await start(root, opts);
   } catch (err) {
-    console.error(`error: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`NOT READY — ${err instanceof Error ? err.message : String(err)}`);
     return 1;
   }
 }
 
-// --- start: plan, bramka budżetu, supervisor w tle --------------------------
+// --- start: brakujące próby, gotowość, potwierdzenie, supervisor w tle --------------------------
+
+/** Kod wyjścia: macierz gotowa, czeka na potwierdzenie (`--confirm <kod>`). */
+export const EXIT_AWAITING_CONFIRMATION = 10;
+/** Kod wyjścia: NOT READY, a wśród blokad są środki OpenRouter. */
+export const EXIT_NO_FUNDS = 3;
+
+export type BlockerKind = "plan" | "key" | "login" | "engine" | "funds" | "proof" | "confirm";
+export interface Blocker { kind: BlockerKind; message: string }
+
+/** Wynik punktu kontrolnego `bench run --json` — jeden obiekt na stdout. */
+export interface CheckpointResult {
+  status: "ready" | "not_ready" | "started" | "nothing_to_do";
+  attempts: number | null;
+  tasks: string[] | null;
+  models: Array<{ id: string; model: string; auth: string }>;
+  judge: { model: string; mode: string } | null;
+  budget_usd: number | null;
+  subscription: boolean;
+  funds: string | null;
+  warnings: string[];
+  blockers: Blocker[];
+  code: string | null;
+  run_id: string | null;
+}
+
+export function emptyCheckpoint(): CheckpointResult {
+  return { status: "not_ready", attempts: null, tasks: null, models: [], judge: null, budget_usd: null,
+    subscription: false, funds: null, warnings: [], blockers: [], code: null, run_id: null };
+}
+
+/**
+ * NOT READY: kod 3, gdy wśród blokad są środki — także obok innych blokad
+ * (wołający polegają na "3 = środki"; pełną listę niesie --json, blockers[].kind).
+ * Inaczej 1.
+ */
+export function notReadyExit(blockers: Blocker[]): number {
+  return blockers.some(b => b.kind === "funds") ? EXIT_NO_FUNDS : 1;
+}
+
+function printCheckpoint(result: CheckpointResult): void {
+  process.stdout.write(JSON.stringify(result) + "\n");
+}
+
+function reportNotReady(result: CheckpointResult, json: boolean): number {
+  result.status = "not_ready";
+  if (json) printCheckpoint(result);
+  console.error(`NOT READY — ${result.blockers.map(b => b.message).join("\n")}`);
+  console.error("Nothing started.");
+  return notReadyExit(result.blockers);
+}
 
 async function start(root: string, opts: StartOptions): Promise<number> {
+  const result = emptyCheckpoint();
+  try {
+    return await checkpointAndStart(root, opts, result);
+  } catch (err) {
+    if (result.status === "started") throw err;
+    // Błąd, który zatrzymuje całe sprawdzanie (zły wybór modeli/zadań,
+    // zmieniona tożsamość profilu, niezgodny kod potwierdzenia).
+    const message = err instanceof Error ? err.message : String(err);
+    const kind: BlockerKind = /Confirmation does not match/.test(message) ? "confirm" : "plan";
+    result.blockers.push({ kind, message });
+    return reportNotReady(result, opts.json);
+  }
+}
+
+async function checkpointAndStart(root: string, opts: StartOptions, result: CheckpointResult): Promise<number> {
+  // Z --json stdout niesie wyłącznie obiekt wyniku — wszystko dla człowieka idzie na stderr.
+  const say = opts.json ? (line: string) => console.error(line) : (line: string) => console.log(line);
   const config = loadConfig(root);
-  const id = newRunId();
-  const dir = ensureRunDir(root, id);
-  const planPath = join(dir, "plan.json");
-  const planArgs = ["attempt", "--root", root, "--plan-out", planPath];
-  if (opts.tasks) planArgs.push("--tasks", opts.tasks.join(","));
-  if (opts.models) planArgs.push("--models", opts.models.join(","));
-  if (opts.trials !== null) planArgs.push("--trials", String(opts.trials));
-  if (opts.maxCost !== null) planArgs.push("--max-cost", String(opts.maxCost));
-  const planned = spawnSync(process.execPath, selfArgs(planArgs), { stdio: "inherit" });
-  const plan = planned.status === 0 ? (readJson(planPath) as unknown as PlanOut | null) : null;
-  if (!plan) {
-    rmSync(dir, { recursive: true, force: true });
-    console.error("error: plan biegu nie powstał (powód wyżej) — nic nie wystartowało");
-    return 1;
-  }
+  const plan = planRun(root, config, { tasks: opts.tasks, models: opts.models, trials: opts.trials, maxCost: opts.maxCost });
+  if (plan.skipped > 0) say(`plan:   ${plan.skipped} zachowanych prób już na dysku — doganiam tylko braki`);
+  if (plan.running > 0) say(`plan:   ${plan.running} prób(y) w toku w innym procesie bench attempt — pomijam (stan: bench status)`);
+  const tasks = [...new Set(plan.jobs.map(j => j.task))];
+  result.attempts = plan.jobs.length;
+  result.tasks = tasks;
+  result.budget_usd = plan.budget_usd;
   if (plan.jobs.length === 0) {
-    rmSync(dir, { recursive: true, force: true });
-    console.log("bench run: nic do zrobienia — wszystkie próby zachowane lub w toku (stan: bench status)");
+    result.status = "nothing_to_do";
+    if (opts.json) printCheckpoint(result);
+    say("bench run: nic do zrobienia — wszystkie próby zachowane lub w toku (stan: bench status)");
     return 0;
-  }
-  // Bramka budżetu PRZED wydaniem pieniędzy: podniesienie budżetu to decyzja człowieka.
-  if (plan.budget_usd !== null && plan.projection_unknown > 0) {
-    rmSync(dir, { recursive: true, force: true });
-    console.error("error: koszt płatnych prób nieznany — uzupełnij pricing");
-    return 3;
-  }
-  if (plan.budget_usd !== null && plan.projected_usd > plan.budget_usd) {
-    rmSync(dir, { recursive: true, force: true });
-    console.error(budgetRefusal(plan));
-    return 3;
   }
   for (const job of plan.jobs) checkIdentity(resolveModel(job.model, config), job);
-  const planningOnly = plan.jobs.some(j => subscriptionBlock(resolveModel(j.model, config)) !== null);
-  if (planningOnly && !opts.dryRun) {
-    rmSync(dir, { recursive: true, force: true });
-    throw new Error("subscription: tylko --dry-run. Wybierz profile api_key przez --models.");
-  }
-  let funds: FundsVerdict | null = null;
-  const exposure = openRouterProjection(plan.jobs, opts.evaluate ? config.judge.model : null);
-  if (opts.fundsCheck && exposure !== null && process.env.OPENROUTER_API_KEY) {
-    funds = fundsVerdict(await openRouterFunds(process.env.OPENROUTER_API_KEY), exposure);
-    if (funds.level === "refuse") {
-      rmSync(dir, { recursive: true, force: true });
-      console.error(`error: ${funds.message} — nic nie wystartowało`);
-      return 3;
-    }
-    if (funds.level === "warn") console.error(`uwaga: ${funds.message}`);
-  }
-  if (opts.dryRun) {
-    rmSync(dir, { recursive: true, force: true });
-    if (funds?.level === "ok") console.log(funds.message);
-    console.log(
-      `bench run --dry-run: ${plan.jobs.length} prób(y), projekcja ~$${plan.projected_usd.toFixed(2)}` +
-        (plan.budget_usd !== null ? ` / budżet $${plan.budget_usd} — mieści się w budżecie` : " (bez budżetu)") +
-        (planningOnly ? "; symulacja pełnego pokrycia, uruchomienie subskrypcji zablokowane" : "; nic nie uruchomiono (to samo polecenie bez --dry-run startuje bieg)"),
-    );
-    return 0;
-  }
+  const judge = opts.evaluate && tasks.some(t => loadTask(root, t).weights.judge > 0) ? config.judge : null;
+  const selected = [...new Set(plan.jobs.map(j => j.model))].map(id => resolveModel(id, config));
+  const specs = [...selected];
+  if (judge) specs.push(judge.mode === "subscription" ? subscriptionJudge(judge.model) : resolveModel(judge.model, config));
+  result.models = selected.map(s => ({ id: s.id, model: s.identity.model, auth: s.identity.auth }));
+  result.judge = judge ? { model: judge.model, mode: judge.mode } : null;
+  result.subscription = specs.some(s => s.identity.auth === "subscription");
 
+  // Jedno przejście zbiera wszystkie blokady (klucze, loginy, silnik, środki,
+  // dowody zadań), żeby użytkownik naprawił je w jednej rundzie. Sprawdzenie,
+  // któremu tania blokada odbiera sens, jest pomijane zamiast zgłaszać szum.
+  const blockers = result.blockers;
+  const block = (kind: BlockerKind, message: string) => {
+    if (!blockers.some(b => b.message === message)) blockers.push({ kind, message });
+  };
+  for (const spec of specs) {
+    if (spec.identity.auth === "subscription") {
+      const reason = subscriptionBlock(spec);
+      if (reason) block("login", reason);
+    } else {
+      const keys = requiredKeysFor(spec.identity.model);
+      if (keys && !keys.some(key => process.env[key]?.trim())) block("key", `Missing ${keys.join(" or ")}`);
+    }
+  }
+  let engine: string | null = null;
+  try {
+    engine = detectEngine(opts.engine);
+    opts.engine = engine;
+  } catch (err) {
+    block("engine", err instanceof Error ? err.message : String(err));
+  }
+  // Bez silnika nie da się sprawdzić loginów ani dowodów zadań — zgłaszamy sam silnik.
+  if (engine) for (const reason of subscriptionLoginBlockers(engine, specs, root)) block("login", reason);
+  let funds: FundsVerdict | null = null;
+  // Bez klucza OpenRouter blokadą jest klucz; zapytanie o saldo nie miałoby czym się uwierzytelnić.
+  if (opts.fundsCheck && usesOpenRouter(specs.map(s => s.identity.model)) && process.env.OPENROUTER_API_KEY?.trim()) {
+    try {
+      funds = fundsVerdict(await openRouterFunds(process.env.OPENROUTER_API_KEY));
+    } catch (err) {
+      funds = { level: "refuse", message: `Nie można potwierdzić środków OpenRouter (${err instanceof Error ? err.message : String(err)})` };
+    }
+    if (funds.level === "refuse") block("funds", funds.message);
+    else {
+      result.funds = funds.message;
+      say(funds.message);
+    }
+  }
+  if (engine) {
+    // Dowody zadań są cache'owane, więc drugie przejście z --confirm jest tanie.
+    const validation = spawnSync(process.execPath, selfArgs(["validate", "--root", root, "--assert",
+      "--tasks", tasks.join(","), "--engine", engine]), { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+    const output = (validation.stdout ?? "") + (validation.stderr ?? "");
+    if (validation.status !== 0) {
+      if (!opts.json) console.error(validation.stdout, validation.stderr);
+      const errors = output.split("\n").filter(line => /^error:/.test(line)).map(line => line.replace(/^error:\s*/, ""));
+      if (errors.length) for (const e of errors) block("proof", `bench validate --assert: ${e}`);
+      else block("proof", `bench validate --assert failed (exit ${validation.status})`);
+    }
+    for (const warning of output.split("\n").filter(line => /^warn:/.test(line))) {
+      result.warnings.push(warning);
+      console.warn(warning);
+    }
+  }
+  if (blockers.length) return reportNotReady(result, opts.json);
+
+  const code = createHash("sha256").update(JSON.stringify({ root, plan: { jobs: plan.jobs, budget_usd: plan.budget_usd }, config, engine,
+    // CLI image tags cover the pin (version, and for Antigravity build and checksums) and the base image.
+    cli: [...new Set(specs.map(s => s.harness))].sort().map(h => cliImageTag(root, h)),
+    eras: tasks.map(t => currentEvalEra(root, config, t)),
+    evaluate: opts.evaluate, fundsCheck: opts.fundsCheck, breaker: opts.breaker, parallel: opts.parallel,
+    evalParallel: opts.evalParallel })).digest("hex").slice(0, 12);
+  if (opts.confirm !== null && opts.confirm !== code) throw new Error("Confirmation does not match this run. Check again.");
+  say(`READY — ${plan.jobs.length} attempt${plan.jobs.length === 1 ? "" : "s"} on ${tasks.join(", ")}`);
+  for (const s of selected) say(`  ${s.id} → ${s.identity.model} (${s.identity.auth})`);
+  say(`  Judge: ${judge ? judge.model + " (" + judge.mode + ")" : "off"}`);
+  if (result.subscription) say("  This run will use subscription quota. Provider overage settings apply.");
+  if (selected.some(s => s.identity.auth === "api_key"))
+    say(`  API trial spend limit: ${plan.budget_usd === null ? "none" : "$" + plan.budget_usd}. Judge excluded.`);
+  if (!opts.confirm) {
+    if (opts.json || !process.stdin.isTTY || !process.stdout.isTTY) {
+      result.status = "ready";
+      result.code = code;
+      if (opts.json) printCheckpoint(result);
+      say(`Awaiting user confirmation. Repeat the same command with --confirm ${code}`);
+      return EXIT_AWAITING_CONFIRMATION;
+    }
+    const terminal = createInterface({ input: process.stdin, output: process.stdout });
+    try {
+      if (!/^(y|yes)$/i.test((await terminal.question("Start this run? [y/N] ")).trim())) return 0;
+    } finally { terminal.close(); }
+  }
+  result.code = code;
+  const id = newRunId();
+  ensureRunDir(root, id);
   const now = new Date().toISOString();
   const jobs: Job[] = dispatchOrder(plan.jobs).map((j) => ({
     id: jobId(j.task, j.model, j.trial),
@@ -266,13 +400,12 @@ async function start(root: string, opts: StartOptions): Promise<number> {
     identity: j.identity,
     billing: j.identity.auth === "subscription" ? "subscription" : "api",
     ...(j.identity.auth === "subscription" ? {
-      account: resolveModel(j.model, config).harness as "codex" | "claude-code", account_limit: 1,
+      account: resolveModel(j.model, config).harness as Interruption["account"], account_limit: 1,
     } : {}),
     trial: j.trial,
     dir: relative(root, join(root, "attempts", j.task, sanitize(j.model), `trial-${j.trial}`)),
     timeout_s: j.timeout_s,
     memory_mb: j.memory_mb,
-    projected_usd: j.projected_usd,
     phase: "queued",
     reason: null,
     queued_at: now,
@@ -303,20 +436,28 @@ async function start(root: string, opts: StartOptions): Promise<number> {
       budget_usd: plan.budget_usd,
       engine: opts.engine,
     },
-    projection: { projected_usd: plan.projected_usd, projection_unknown: plan.projection_unknown, estimated_trials: plan.estimated_trials },
     spent_usd: 0,
     live_usd: 0,
     jobs,
   };
   writeRun(root, run);
-  appendEvent(root, id, { event: "created", jobs: jobs.length, projected_usd: plan.projected_usd, budget_usd: plan.budget_usd, ...(funds ? { funds: funds.message } : {}) });
+  appendEvent(root, id, { event: "created", jobs: jobs.length, budget_usd: plan.budget_usd, ...(funds ? { funds: funds.message } : {}) });
 
-  if (opts.foreground) return supervise(root, id);
+  result.status = "started";
+  result.run_id = id;
+  if (opts.json) printCheckpoint(result);
+  if (opts.foreground) {
+    if (!opts.json) return supervise(root, id);
+    // stdout niesie już wynik JSON — dziennik supervisora idzie na stderr.
+    const log = console.log;
+    console.log = (...args: unknown[]) => console.error(...args);
+    try { return await supervise(root, id); } finally { console.log = log; }
+  }
   launchSupervisor(root, id);
-  console.log(
+  say(
     [
       "",
-      `bench run: ${id} wystartował w tle — ${jobs.length} prób(y), projekcja ~$${plan.projected_usd.toFixed(2)}` +
+      `bench run: ${id} wystartował w tle — ${jobs.length} prób(y)` +
         (plan.budget_usd !== null ? ` / budżet $${plan.budget_usd}` : " (bez budżetu)"),
       `  stan:       bench run status ${id}   (--watch na żywo, --json dla skryptów)`,
       `  sterowanie: bench run pause|resume|cancel ${id}`,
@@ -324,41 +465,6 @@ async function start(root: string, opts: StartOptions): Promise<number> {
     ].join("\n"),
   );
   return 0;
-}
-
-/**
- * Komunikat odmowy startu (kod 3). Projekcja komórki bez historii kosztu to
- * SZACUNEK: cena modelu × stały prior tokenów (TOKEN_PRIOR w attempt.ts) —
- * rząd wielkości sesji na dużym repo, bo przed pierwszą próbą runner nie
- * wie o zadaniu nic, co uczciwie skalowałoby koszt. Na małym repo zawyża
- * go kilkanaście razy i blokuje pierwszy bieg. Zamiast obniżać stałą
- * (zaniżyłaby projekcję tam, gdzie próby są drogie), komunikat mówi, jak
- * dojść do projekcji z faktów: jedna próba na komórkę, potem dobranie
- * reszty — wtedy liczy się mediana faktycznych kosztów.
- */
-export function budgetRefusal(plan: Pick<PlanOut, "jobs" | "projected_usd" | "budget_usd" | "estimated_trials">): string {
-  const lines = [
-    `error: projekcja ~$${plan.projected_usd.toFixed(2)} przekracza budżet biegu $${plan.budget_usd} — ` +
-      "zawęź macierz (--tasks / --models / --trials) albo świadomie podnieś budżet (--max-cost / defaults.max_cost_usd)",
-  ];
-  if (plan.estimated_trials === 0) return lines[0] as string;
-  lines.push(
-    `       ${plan.estimated_trials} z ${plan.jobs.length} prób to SZACUNEK bez historii kosztu — celowo ostrożny: ` +
-      "na małym repo próba bywa kilkanaście razy tańsza, na dużym droższa.",
-  );
-  const first = plan.jobs.filter((j) => j.trial === 1);
-  const firstUsd = first.reduce((acc, j) => acc + (j.projected_usd ?? 0), 0);
-  if (first.length > 0 && first.length < plan.jobs.length && plan.budget_usd !== null && firstUsd <= plan.budget_usd) {
-    lines.push(
-      `       Zacznij od tego samego polecenia z \`--trials 1\` (${first.length} prób, projekcja ~$${firstUsd.toFixed(2)} — mieści się w budżecie), ` +
-        "potem powtórz je z docelowym --trials: runner dobierze brakujące próby, a projekcję policzy już z faktycznego kosztu pierwszych.",
-    );
-  } else {
-    lines.push(
-      "       Zmierz najpierw mniejszy wycinek (jedno zadanie albo jeden model, --trials 1): kolejne projekcje policzą się z faktycznego kosztu prób.",
-    );
-  }
-  return lines.join("\n");
 }
 
 function launchSupervisor(root: string, id: string): void {
@@ -529,6 +635,9 @@ async function supervise(root: string, id: string): Promise<number> {
 
   // Obrazy raz na bieg — próby biorą gotowe (`bench attempt --prepared`).
   const engine = detectEngine(run.options.engine);
+  const pending = run.jobs.filter(j => !TERMINAL_PHASES.includes(j.phase)).map(j => resolveModel(j.model, config));
+  if (run.options.evaluate && config.judge.mode === "subscription" && run.jobs.some(j => loadTask(root, j.task).weights.judge > 0)) pending.push(subscriptionJudge(config.judge.model));
+  checkSubscriptions(engine, pending);
   run.status = "preparing";
   writeRun(root, { ...run, updated_at: new Date().toISOString() });
   const queuedTasks = [...new Set(run.jobs.filter((j) => j.phase === "queued").map((j) => j.task))];
@@ -542,7 +651,10 @@ async function supervise(root: string, id: string): Promise<number> {
         const url = urls.get(task.repo);
         if (!url) throw new Error(`repo "${task.repo}" nie istnieje w base_repos`);
         proveTask(engine, root, baseImage, config, name, task, url);
-        prepareTaskImage(engine, root, baseImage, name, task, url);
+        const prepared = prepareTaskImage(engine, root, baseImage, name, task, url);
+        // One attempt image per CLI of this task's queued jobs: task image + one CLI directory.
+        const harnesses = new Set(run.jobs.filter((j) => j.task === name && j.phase === "queued").map((j) => resolveModel(j.model, config).harness));
+        for (const harness of harnesses) ensureAttemptImage(engine, prepared.image, ensureCliImage(engine, root, harness), harness);
         event({ event: "prepared", task: name });
       } catch (err) {
         say(String(err));
@@ -805,7 +917,7 @@ export function renderRun(run: RunState, liveness: "alive" | "dead" | "finished"
   const state = liveness === "dead" ? `${run.status} — SUPERVISOR NIE ODPOWIADA (bench run resume ${run.id})` : run.status;
   lines.push(`bench run ${run.id} — ${state}; start ${ago(run.created_at)} temu na ${run.host}`);
   lines.push(
-    `  ${runSummaryLine(run)}; projekcja ~$${run.projection.projected_usd.toFixed(2)}` +
+    `  ${runSummaryLine(run)}` +
       (run.stop_reason ? `; zatrzymany: ${run.stop_reason}` : "") +
       `; równolegle ${run.options.parallel} prób / ${run.options.eval_parallel} ocen`,
   );

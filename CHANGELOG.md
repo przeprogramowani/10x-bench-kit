@@ -6,6 +6,47 @@ porównywalności wyników — dashboard nie miesza wyników sprzed i po takim
 release. Zmiany łamiące schemat `task.yaml` lub `bench.config.yaml` zawsze
 są `[scoring-breaking]` i wymagają noty migracyjnej.
 
+## 0.46.0 — 2026-12-13
+
+**Subskrypcje CLI (eksperymentalnie), punkt kontrolny startu i osobne
+obrazy CLI.** Neutralny — bramka zaliczenia, wersja scoringu i stemple
+ery bez zmian; zachowane próby i wyniki pozostają świeże. Zmienia się
+interfejs `bench run` (niżej).
+
+- **Subskrypcje — eksperymentalne.** Claude Code, Codex i Google
+  Antigravity (`agy`) mogą wykonywać próby i sędziować na loginie
+  subskrypcji w kontenerze: `bench login <cli>`, profil z
+  `auth: subscription`, `judge.mode: subscription`. Sprawdzone na
+  atrapach i na prawdziwych CLI bez loginu (flagi, pola wyniku,
+  komunikaty braku logowania); pełny bieg na prawdziwym koncie nie był
+  jeszcze potwierdzony. Wykrywanie wyczerpanego limitu konta nie jest
+  zaimplementowane. Przełączenie sędziego na `judge.mode: subscription`
+  to nowa ścieżka oceny, czyli nowa era.
+- **Punkt kontrolny zamiast `--dry-run`.** `bench run` raportuje READY
+  albo NOT READY i czeka na `--confirm <kod>`. `--dry-run` i prognoza
+  kosztu są usunięte. Wszystkie blokady (klucze, silnik, loginy, środki,
+  dowody zadań) wychodzą w jednym przejściu. `--json` daje jeden obiekt
+  ze statusem, kodem potwierdzenia i blokadami. Kody wyjścia: 10 = READY,
+  czeka na potwierdzenie; 3 = wśród blokad są środki OpenRouter; 1 =
+  inne NOT READY. `bench attempt --plan-out` jest usunięte.
+- **Odrzucone logowanie w trakcie biegu** to awaria środowiska, nie
+  wynik modelu: bez ponowienia, bezpiecznik wstrzymuje bieg, a powód
+  wskazuje `bench login <cli>` i `bench run resume <id>`.
+- **Obrazy.** `bench-base` nie zawiera już CLI agentów. Każde CLI ma
+  własny obraz (`bench-cli-<nazwa>`), guardy biegną na obrazie zadania
+  bez CLI, a próba na obrazie zadania z jedną warstwą CLI. Bump pinu
+  jednego CLI przebudowuje tylko to CLI; budowane są tylko CLI potrzebne
+  w biegu. Pierwszy bieg po aktualizacji buduje obrazy od nowa (sieć,
+  kilka minut). `attempt.json` zapisuje `harness.image_id`.
+- **Antigravity.** Pin (wersja, build, sumy) żyje w
+  `antigravity.pin.json`; archiwum pobiera i weryfikuje host, a wolumen
+  logowania trzyma wyłącznie poświadczenia.
+- **`bench doctor`** sprawdza DNS z wnętrza kontenera i podaje naprawę
+  (dla colimy: `docker.dns` w `colima.yaml`).
+- **Wydania** wymagają zielonego płatnego e2e na wydawanym commicie
+  (`release.mjs`; awaryjnie `--skip-paid-e2e`). Pull requesty zostają
+  offline.
+
 ## 0.45.1 — 2026-12-13
 
 **`bench doctor` rozpoznaje colimę.** Neutralny — bez zmian scoringu,

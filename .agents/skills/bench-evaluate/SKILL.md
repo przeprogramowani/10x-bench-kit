@@ -29,25 +29,14 @@ preflight → scope + cost → bench run (background; status on demand) → hand
 
 ## Hard rules
 
-1. **Keep the run within budget.** `defaults.max_cost_usd` (or
-   `--max-cost`) caps incremental trial spend (`paid_usd`). Judge charges
-   and fixed subscription fees are separate. Exit 3 means the projection
-   exceeds the cap or a paid estimate is missing. For missing prices,
-   check the profile and concrete model in `pricing`. For an overrun,
-   offer a smaller scope. Raising the cap needs explicit approval.
-   The supervisor counts finished and live spend and stops dispatch and
-   running attempts on overrun.
-   On a first run the projection is an estimate from a fixed token
-   prior, deliberately cautious (a small repo can cost many times
-   less). When the refusal says so, offer the path it names before
-   asking for a bigger budget: the same command with `--trials 1`,
-   then again with the target `--trials` — the top-up is then projected
-   from the recorded spend of the first attempts.
-   For OpenRouter, the runner compares projected spend on that route
-   with the smaller of the remaining key limit and account credits.
-   A judge on OpenRouter also needs available funds. Insufficient funds
-   also return exit 3. Report the cause and let the user adjust the key
-   limit or balance. Never bypass it with `--no-funds-check` on your own.
+1. **Keep the run within budget.** The supervisor tracks known trial
+   charges during execution, including the live pulse, and stops on
+   overrun. In-flight usage may exceed the cap before stopping. Raising
+   the cap needs explicit approval. Judge fees and unknown subscription
+   charges are separate. Do not predict spend before launch.
+   OpenRouter needs a positive account balance and available key limit
+   for attempts and judging. Exit 3 means the check failed. Report the
+   cause. Never bypass it with `--no-funds-check` on your own.
 2. **Preserved attempts are sacred.** Never delete anything under
    `attempts/`. Top-up is the default: existing trials count toward
    `--trials`. `--force` needs a stated reason.
@@ -64,12 +53,9 @@ preflight → scope + cost → bench run (background; status on demand) → hand
 
 ### 1. Preflight
 
-- Run `bench doctor` and `bench validate`. Route readiness issues to
-  bench-status. A subscription blocker in doctor still permits a
-  requested dry run. For projection only, go to step 2 and stop after
-  reporting the plan. A projection never replaces proof on the pin.
-- **New tasks** (`ready` in `bench backlog`, no attempts yet):
-  `bench validate --assert --tasks <new tasks>`. No model calls. For PR tasks the runner
+- `bench run` checks the selected jobs and performs `bench validate --assert`
+  before confirmation. Use `bench doctor` to investigate setup failures.
+  For new PR tasks the runner
   checks the pin (repo guards green, `tests/<task>-pr` red with test
   diagnostics) and the merged SHA (all deterministic guards green).
   Inspect any setup error or unexpected failure before launch. Never
@@ -80,42 +66,41 @@ preflight → scope + cost → bench run (background; status on demand) → hand
   that crashes needs a different install or test command
   (bench-create-task, BUILD.md step 2).
 
-### 2. Scope and cost
+### 2. Check readiness
 
-Use `defaults.models` unless the user selects other IDs. Pass names
-unchanged to `--models`. Resolve each through `model_profiles` for display
-and show the concrete model, CLI and `auth`. Direct IDs use API keys.
-Use the same profile ID for top-ups and a fresh name for a change of
-model or auth. Keep `judge.model` a separate concrete API ID.
-
-Use all tasks and `defaults.trials` unless narrowed. Read `bench status`
-for preserved, running and missing trials. Use the runner's projection
-for missing trials. It draws on paid history and token prices. Label
-estimates. For example, with the README profiles, a mixed simulation is:
+Use defaults unless the user narrows the scope. Pass profile names
+unchanged. A change to the model or auth needs a fresh profile name.
 
 ```
-bench run --dry-run --models sonnet-api,sonnet-sub,codex-sub
+bench run [--tasks x,y] [--models a,b] [--trials n] [--parallel n] [--max-cost <usd>] --json
 ```
 
-A dry run starts no supervisor and spends nothing. With a cap, exit 0
-means the projection fits the configured budget. Pending `auth: subscription`
-trials assume full coverage in this simulation and block the **entire**
-live plan. Report the limitation. Never switch to a key, drop profiles
-or copy operator login state to make it run. When the user selects an
-API-only subset, project that exact selection before dispatch. Preserve
-the preflight and new-task proof above for every live run.
+`--json` prints one object on stdout: `status` (`ready`, `not_ready`,
+`nothing_to_do`, `started`), `attempts`, `tasks`, `models`, `judge`,
+`blockers` (each `{kind, message}`) and, when ready, the confirmation
+`code`. Exit code 10 means READY and awaiting confirmation; 1 means
+NOT READY; 3 means OpenRouter funds are among the blockers (read `blockers[].kind` from `--json` for the full list). One pass reports
+every blocker (keys, logins, engine, funds, task proofs), so the user
+fixes them in one round.
 
-### 3. Run — `bench run`, never block the turn
+Show **NOT READY** with the reported blockers, or **READY** with the
+tasks, missing attempt count, model IDs, CLIs, auth and judge. Existing
+attempts are preserved. For subscriptions say that the run will consume
+quota and provider overage settings apply. Use dedicated container logins
+(`bench login codex`, `bench login claude-code` or `bench login antigravity`).
+Only use trusted tasks because the container can read its login.
+Never copy host sessions, switch to a key or silently drop a profile.
+A subscription judge uses a concrete native CLI ID and `judge.mode: subscription`.
 
-```
-bench run [--tasks x,y] [--models a,b] [--trials n] [--parallel n] [--max-cost <usd>] [--dry-run]
-```
+### 3. Confirm and run
 
-It plans the missing attempts (top-up: preserved trials are skipped),
-checks the budget (rule 1), starts a detached supervisor and returns a
-run id within a second. Report the id, the attempt count and the
-projection, then hand the turn back. The supervisor builds the images
-once, runs **one `bench attempt` process per attempt** (a crash, OOM
+Wait for the user's confirmation of this checkpoint. Then repeat the
+same command with `--confirm <code>` (the `code` field). If the selection
+or a CLI pin of the selected models or judge changes, the code changes:
+show the new checkpoint and obtain confirmation again. Report
+the run id and return control to the user. The supervisor builds the images
+once (each task image, plus one image per agent CLI the run uses and
+one attempt image per task and CLI), runs **one `bench attempt` process per attempt** (a crash, OOM
 or hang ends that attempt, never the matrix), admits attempts by free
 engine memory, and evaluates each preserved attempt right after it.
 
@@ -167,7 +152,7 @@ harness failure. Cross-model guard alerts require reading the specific
 failed assertions before changing the pool.
 
 Evaluation is automatic under `bench run` (`--no-evaluate` turns it
-off): guards in a container, then the API judge on the diff, results
+off): guards in a container, then the configured judge on the diff, results
 in `results/<task>/<model>/trial-N/`. An evaluation error stays with
 that attempt. Once the cause is fixed, run
 `bench evaluate --attempt <dir>` for it. A bare `bench evaluate` is

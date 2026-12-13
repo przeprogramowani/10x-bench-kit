@@ -5,7 +5,6 @@ import type { ResolvedModel } from "./harness.ts";
  * Kolejka biegu `bench run` — stan na dysku, jeden pisarz (supervisor).
  *
  * attempts/.runs/<id>/
- * ├── plan.json        # plan i projekcja kosztu (`bench attempt --plan-out`)
  * ├── run.json         # stan biegu + zadań (job), przepisywany atomowo przez supervisora
  * ├── events.jsonl     # dziennik przejść faz (append-only)
  * ├── control.json     # polecenie dla supervisora (pause / resume / cancel) — pisze CLI
@@ -60,7 +59,6 @@ export interface Job {
   dir: string;
   timeout_s: number;
   memory_mb: number | null;
-  projected_usd: number | null;
   identity?: ResolvedModel["identity"];
   billing?: BillingType;
   paid_usd?: number | null;
@@ -123,7 +121,6 @@ export interface RunState {
   /** Wyzwolony bezpiecznik środowiska — bieg w pauzie do `bench run resume`. */
   breaker?: Breaker | null;
   options: RunOptions;
-  projection: { projected_usd: number; projection_unknown: number; estimated_trials: number };
   /** Koszt zakończonych prób biegu. */
   spent_usd: number;
   /** Koszt prób w toku (z pulsu). */
@@ -215,9 +212,7 @@ export function budgetState(jobs: Pick<Job, "phase" | "cost_usd" | "live" | "pai
   const partials = jobs.flatMap(j => j.interruptions ?? []);
   const spent = partials.reduce((s, i) => s + (i.paid_usd ?? 0), 0) + settled.reduce((acc, j) => acc + (paid(j) ?? 0), 0);
   const unknown = partials.some(i => i.paid_usd === null)
-    || settled.some(j => j.paid_usd === null || (j.billing === "subscription" && j.cost_usd != null && paid(j) === null))
-    || jobs.some(j => (j.phase === "running" || j.phase === "starting") &&
-      j.live?.billing === "subscription" && paid(j.live) === null);
+    || settled.some(j => j.billing !== "subscription" && j.paid_usd === null);
   const live = jobs
     .filter((j) => j.phase === "starting" || j.phase === "running")
     .reduce((acc, j) => acc + (paid(j.live) ?? 0), 0);
@@ -305,9 +300,11 @@ export function runSummaryLine(run: RunState): string {
     c.skipped ? `${c.skipped} pominięte` : "",
     c.cancelled ? `${c.cancelled} anulowane` : "",
   ].filter(Boolean);
+  if (run.jobs.length && run.jobs.every(j => j.billing === "subscription" && j.paid_usd == null))
+    return `${parts.join(" · ")} — użycie subskrypcji, dopłaty nieznane`;
   const budget = run.options.budget_usd !== null ? ` / $${run.options.budget_usd}` : "";
   const live = run.live_usd > 0 ? ` (+$${run.live_usd.toFixed(2)} w toku)` : "";
-  return `${parts.join(" · ") || "brak zadań"} — koszt $${run.spent_usd.toFixed(2)}${live}${budget}`;
+  return `${parts.join(" · ") || "brak zadań"} — znany koszt $${run.spent_usd.toFixed(2)}${live}${budget}`;
 }
 
 export function ensureRunDir(root: string, id: string): string {

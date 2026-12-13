@@ -21,7 +21,7 @@ procedury (pliki obok SKILL.md) dopiero, gdy są potrzebne:
 |---|---|---|---|
 | **status** — czy instancja jest gotowa | **bench-status** | Punkt wejścia: maszyna, klucze, repo bazowe, modele i sędzia, zielony `bench validate`, rozgrzanie obrazu bazowego w tle; gdy wszystko zielone — brief instancji (co testujemy, na jakich modelach, sędzia, budżet, wyniki); jeden kolejny krok. Bez zadania-demo — pierwszym dowodem toru kontenerów jest pierwsze prawdziwe zadanie | `SKILL.md` |
 | **create task** — co mierzymy | **bench-create-task** | Zadania z prawdziwej pracy firmy, w krótkiej rozmowie. Użytkownik wskazuje PR/commit → skill go znajduje i potwierdza; nie wskazuje nic → tani subagent (klasa Sonnet/Flash) przegląda ostatni kwartał historii i proponuje 3–5 kandydatów (bugfix, feature, refaktor), użytkownik wybiera wszystkie, część albo coś innego. Zmergowana zmiana z testami staje się zadaniem. Pin to rodzic zmiany, testy zmiany to ukryty guard fail-to-pass, a kod zmiany to referencja, której agent nie widzi. Zlecenia trafiają do `tasks/backlog.md` z decyzją i klasą; budowa jest statyczna (pliki zadania, rubryka z blokiem jakości o stałych nazwach kryteriów, raport `reports/<zadanie>-build.md`, zielony `bench validate`) — bez kontenerów, sędziego i prób | `MINING.md` + `mine-prs.mjs`, `BUILD.md` + `RUBRIC_AUTHORING.md` (subagent per zlecenie), `BACKLOG_TEMPLATE.md`, `REPORT_TEMPLATE.md` |
-| **evaluate** — uruchamiamy i oceniamy modele | **bench-evaluate** | Dowód nowych zadań na pinie (`bench validate --assert`) przed pierwszą próbą, bieg macierzy modele × zadania × próby przez `bench run` (supervisor w tle, proces na próbę, ocena `bench evaluate` — guardy + sędzia API na diffie — zaraz po każdej próbie, budżet i postęp na żywo; agent nie blokuje tury), zachowane próby z top-upem, przekazanie z planem commitów; nowy model mierzony na tych samych zadaniach co obecny | `SKILL.md` |
+| **evaluate** — uruchamiamy i oceniamy modele | **bench-evaluate** | Dowód nowych zadań na pinie (`bench validate --assert`) przed pierwszą próbą, bieg macierzy modele × zadania × próby przez `bench run` (supervisor w tle, proces na próbę, ocena `bench evaluate` — guardy + sędzia na diffie — zaraz po każdej próbie, budżet i postęp na żywo; agent nie blokuje tury), zachowane próby z top-upem, przekazanie z planem commitów; nowy model mierzony na tych samych zadaniach co obecny | `SKILL.md` |
 | **analysis** — co z tego wynika | **bench-analysis** | Analiza wyników wspierana przez agenta, w rozmowie, kończona decyzją routingu: który model (i które CLI) dostaje którą klasę pracy, za ile za akceptowalny wynik, z jaką pewnością. Trzy osie po kolei: skuteczność, jakość zaliczonej pracy, cena. Wszystko liczy `summarize.mjs` + `analytics.mjs`: pass rate z przedziałem, pass^k, klasa × model po ZADANIACH, porównania parowe (test znaków) skuteczności i jakości (z progiem szumu sędziego), blok jakości rubryki, rozmiar zmian wobec referencji, błędy przeoczone przez testy, rozdzielczość zbioru zadań | `EXPLAIN.md` (diagnoza zaskakującego wyniku z zachowanej próby) |
 
 ## Zasady nadrzędne (obowiązują zawsze, szczegóły w skillach)
@@ -50,7 +50,7 @@ procedury (pliki obok SKILL.md) dopiero, gdy są potrzebne:
   werdyktem. `total` zostaje miarą jakości, a decyzja jest w polu
   `passed` (`pass_reason` mówi, co zawiodło).
 - **Jeden sędzia** — oceną jest `bench evaluate`: guardy w kontenerze
-  i sędzia API na diffie (`judge.mode: api`). Ścieżka oceny jest
+  i sędzia na diffie (`judge.mode: api` albo `subscription`). Ścieżka oceny jest
   częścią ery, więc wynik oceniony inaczej `bench status` pokazuje jako
   nieświeży ("ścieżka oceny X→Y").
 - **Świadomość er** — zmiany `task_hash`, rubryki, sędziego, ścieżki
@@ -64,17 +64,20 @@ procedury (pliki obok SKILL.md) dopiero, gdy są potrzebne:
   i dostawcę, a `auth` przyjmuje `api_key` albo `subscription`. Nie pytaj
   o typ abonamentu. Pokazuj nazwę, konkretny model, CLI i sposób logowania.
   Do top-upu używaj tej samej nazwy. Zmiana modelu lub `auth` wymaga nowej
-  nazwy. Sędzia ma osobne `judge.model` z bezpośrednim ID modelu API.
+  nazwy. Sędzia ma osobne `judge.model` z konkretnym ID API lub natywnego CLI.
   Sekrety pozostają w środowisku operatora. Sprawdzaj wyłącznie ich obecność.
-- **Subskrypcje są tylko do symulacji** — wyłącznie natywne
-  `claude-code:` i `codex:` w `bench run --dry-run`. Symulacja zakłada
-  pełne pokrycie. Nie potwierdza logowania, limitów ani braku dopłat.
-  Oczekująca próba subskrypcyjna blokuje start całej macierzy. Nie
-  przełączaj na klucz ani nie pomijaj profili bez zlecenia użytkownika.
-  Nie kopiuj sesji CLI ani tokenów operatora do kontenera.
-- **Budżet całego biegu** — `defaults.max_cost_usd` ogranicza dodatkowy
-  wydatek na próby (`paid_usd`). Kod 3 może oznaczać przekroczoną lub niepełną
-  projekcję przy ustawionym limicie. Przy braku ceny sprawdź `pricing`.
+- **Subskrypcje** — natywne `claude-code:`, `codex:` i `antigravity:` (Gemini).
+  Wykorzystują osobny login w kontenerze przez `bench login <cli>`.
+  Nie kopiuj sesji hosta, nie przełączaj na API. Używaj zaufanych repozytoriów,
+  bo procesy próby mają dostęp do loginu. Powiedz, że bieg zużyje limit konta.
+- **Start** — `bench run` sprawdza gotowość i w jednym przejściu zgłasza
+  wszystkie blokady. Pokaż blokady albo zakres READY (`--json`: obiekt
+  z `status`, `code`, `blockers`; kod wyjścia 10 = READY, czeka na
+  potwierdzenie). Dopiero po potwierdzeniu użytkownika ponów polecenie
+  z `--confirm <kod>`.
+- **Budżet całego biegu** — bez prognozy kosztu. `defaults.max_cost_usd`
+  ogranicza znane wydatki na próby w trakcie biegu. Nieznane dopłaty
+  subskrypcji pozostają poza limitem.
   Podniesienie budżetu wymaga zgody użytkownika. Po przekroczeniu limitu
   supervisor wstrzymuje zlecanie i zatrzymuje próby w toku (zachowane
   z `stopped`, bez oceny). Raportuj wydatki zakończonych prób i puls prób
@@ -82,6 +85,8 @@ procedury (pliki obok SKILL.md) dopiero, gdy są potrzebne:
 - **Środki OpenRouter** — przed startem sprawdź przez runner limit
   klucza i kredyty konta. Kod 3 może też oznaczać brak środków na
   próby rozliczane przez OpenRouter lub wyczerpanie środków sędziego.
+  `bench run` zwraca 3, gdy wśród blokad są środki — także obok innych
+  blokad (pełna lista: `--json`, `blockers[].kind`).
   Nie omijaj tej kontroli bez decyzji użytkownika.
 - **Porównania** — zachowaj kolejność z bench-analysis. Najpierw
   wiarygodność wyniku, potem jakość zaliczonych prób i koszt API (`cost_usd`) na
@@ -139,7 +144,9 @@ procedury (pliki obok SKILL.md) dopiero, gdy są potrzebne:
   `chore(release): X.Y.Z — …` i tag `vX.Y.Z`. W repo template'u wydawaj
   **wyłącznie skryptem** `.github/scripts/release.mjs <wersja> "<opis>"`
   — robi walidację i wszystkie kroki atomowo; spójność
-  VERSION↔CHANGELOG pilnuje też CI.
+  VERSION↔CHANGELOG pilnuje też CI. Skrypt wymaga zielonego płatnego
+  e2e na bieżącym HEAD mastera (`gh workflow run ci.yaml --ref master
+  -f paid_e2e=true`).
 
 ## Lokalne klony rep bazowych — `.repos/<nazwa>/`
 

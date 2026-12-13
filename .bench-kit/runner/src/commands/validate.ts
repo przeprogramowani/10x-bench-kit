@@ -265,7 +265,7 @@ export async function validateCommand(args: string[]): Promise<number> {
       });
     }
   }
-  if (config && parseModelId(config.judge.model).harness !== "opencode") {
+  if (config && config.judge.mode !== "subscription" && parseModelId(config.judge.model).harness !== "opencode") {
     report({
       level: "error",
       where: "bench.config.yaml",

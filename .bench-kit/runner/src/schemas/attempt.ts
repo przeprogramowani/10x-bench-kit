@@ -43,9 +43,11 @@ export const AttemptSchema = z.object({
    */
   harness: z
     .object({
-      name: z.enum(["opencode", "claude-code", "codex"]),
+      name: z.enum(["opencode", "claude-code", "codex", "antigravity"]),
       version: z.string().min(1),
       route: z.enum(["native", "openrouter"]),
+      /** Id of the CLI image the attempt ran with. Absent = attempt from before per-CLI images. */
+      image_id: z.string().min(1).optional(),
     })
     .optional(),
   /**

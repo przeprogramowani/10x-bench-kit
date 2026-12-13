@@ -8,7 +8,7 @@ import type { Job } from "./queue.ts";
 // agent workspace. Neither a generic 429 nor text in a tool result qualifies.
 export const Interruption = z.strictObject({
   execution: z.uuid(),
-  account: z.enum(["codex", "claude-code"]),
+  account: z.enum(["codex", "claude-code", "antigravity"]),
   reason: z.literal("quota_exhausted"),
   resets: z.array(z.iso.datetime().nullable()).min(1),
   duration_s: z.number().nonnegative(),

@@ -22,6 +22,7 @@
  * Kontrakt zachowanej próby (jedyny punkt styku wykonanie ↔ ocena):
  * .bench-kit/ATTEMPT_FORMAT.md; schematy danych w src/schemas/.
  */
+import { loginCommand } from "./lib/subscription.ts";
 import { runCommand } from "./commands/run.ts";
 import { attemptCommand } from "./commands/attempt.ts";
 import { evaluateCommand } from "./commands/evaluate.ts";
@@ -41,6 +42,7 @@ import { applyDiskTmpdir } from "./lib/tmpdir.ts";
 import { resolve } from "node:path";
 
 const COMMANDS: Record<string, (args: string[]) => Promise<number>> = {
+  login: loginCommand,
   run: runCommand,
   attempt: attemptCommand,
   evaluate: evaluateCommand,
@@ -69,7 +71,7 @@ const handler = command ? COMMANDS[command] : undefined;
 }
 
 if (!handler) {
-  console.error("usage: bench <run|attempt|evaluate|status|backlog|changes|shell|validate|report|leaderboard|assert|judge|calibrate|doctor> [options]");
+  console.error("usage: bench <login|run|attempt|evaluate|status|backlog|changes|shell|validate|report|leaderboard|assert|judge|calibrate|doctor> [options]");
   process.exit(2);
 }
 

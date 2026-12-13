@@ -27,8 +27,9 @@ import { findInstanceRoot, loadConfig } from "../lib/instance.ts";
 import type { BenchConfig } from "../schemas/config.ts";
 import { baseImageTag, colimaProfile, engineMemoryBytes, engineStartHint, ensureBaseImage, environmentDockerfile, sh } from "../lib/containers.ts";
 import { gitAuthArgs } from "../lib/git-auth.ts";
-import { requiredKeysFor, resolveModel, subscriptionBlock } from "../lib/harness.ts";
-import { describeFunds, openRouterFunds, usesOpenRouter } from "../lib/funds.ts";
+import { checkSubscriptions } from "../lib/subscription.ts";
+import { subscriptionJudge, requiredKeysFor, resolveModel } from "../lib/harness.ts";
+import { fundsVerdict, openRouterFunds, usesOpenRouter } from "../lib/funds.ts";
 
 interface Options {
   root: string;
@@ -63,6 +64,31 @@ interface CheckResult {
   status: "OK" | "BRAK" | "WARN";
   detail: string;
   fix?: string;
+}
+
+/**
+ * Rozwiązywanie nazw Z WNĘTRZA kontenera. Host może mieć sprawny DNS,
+ * a maszyna silnika nie (wbudowany resolver colimy/limy potrafi milczeć,
+ * np. obok VPN-a z własnym DNS) — wtedy padają budowy obrazów (apt, npm),
+ * pobieranie obrazów i każde wywołanie modelu z próby, a objawem jest
+ * dopiero nieczytelny błąd budowy. null = obraz próbny nie ma `getent`,
+ * nie ma czym sprawdzić.
+ */
+export function dnsCheck(engine: string, image: string, host = "registry.npmjs.org"): CheckResult | null {
+  const probe = sh(engine, ["run", "--rm", image, "getent", "hosts", host], { timeout: 60_000 });
+  if (probe.status === 0) return { name: "DNS w kontenerze", status: "OK", detail: `${host} rozwiązuje się z kontenera` };
+  // 125–127: silnik nie uruchomił polecenia (brak getent w obrazie) — to nie werdykt o DNS.
+  if (probe.status === null || probe.status >= 125) return null;
+  const context = process.env.DOCKER_HOST ? undefined : sh("docker", ["context", "show"], { timeout: 5_000 }).stdout;
+  const profile = engine === "docker" ? colimaProfile(process.env.DOCKER_HOST, context) : null;
+  return {
+    name: "DNS w kontenerze",
+    status: "BRAK",
+    detail: `kontener nie rozwiązuje nazwy ${host} — budowa obrazów i wywołania modeli z prób padną`,
+    fix: profile
+      ? `colima: wbudowany resolver maszyny nie odpowiada — ustaw w ~/.colima/${profile}/colima.yaml \`docker: { dns: [1.1.1.1, 8.8.8.8] }\` (kontenery i budowy pytają publiczny DNS wprost) i zrestartuj (\`colima restart${profile === "default" ? "" : ` --profile ${profile}`}\`) — obrazy i loginy zostają`
+      : `sprawdź DNS maszyny silnika: \`${engine} run --rm ${image} getent hosts ${host}\` (Docker Desktop: Settings → Docker Engine → "dns"; podman machine: /etc/resolv.conf maszyny)`,
+  };
 }
 
 export async function doctorCommand(args: string[]): Promise<number> {
@@ -117,6 +143,10 @@ export async function doctorCommand(args: string[]): Promise<number> {
       } else {
         checks.push({ name: "start kontenera", status: "OK", detail: `próbny kontener (${probeImage.slice(0, 40)})` });
         checks.push(tmpMountCheck(alive, probeImage, tmpdir()));
+        if (!opts.offline) {
+          const dns = dnsCheck(alive, probeImage);
+          if (dns) checks.push(dns);
+        }
       }
     }
   }
@@ -239,10 +269,16 @@ export async function doctorCommand(args: string[]): Promise<number> {
     // Alternatywy (np. OPENAI_API_KEY | CODEX_API_KEY): wystarczy którakolwiek.
     const needed = new Map<string, string[]>();
     for (const id of [config.judge.model, ...config.defaults.models]) {
-      const spec = resolveModel(id, config);
-      const block = subscriptionBlock(spec);
-      if (block) {
-        checks.push({ name: id, status: "BRAK", detail: block, fix: "bench run --dry-run" });
+      const spec = id === config.judge.model && config.judge.mode === "subscription"
+        ? subscriptionJudge(id) : resolveModel(id, config);
+      if (spec.identity.auth === "subscription") {
+        try {
+          if (!alive) throw new Error("No container engine");
+          checkSubscriptions(alive, [spec]);
+          checks.push({ name: id, status: "OK", detail: "Subscription volume present. Login validity and quota unverified." });
+        } catch (error) {
+          checks.push({ name: id, status: "BRAK", detail: String(error), fix: `bench login ${spec.harness}` });
+        }
         continue;
       }
       const keys = requiredKeysFor(spec.identity.model);
@@ -264,14 +300,11 @@ export async function doctorCommand(args: string[]): Promise<number> {
     const routed = [config.judge.model, ...config.defaults.models.map(id => resolveModel(id, config).identity.model)];
     if (!opts.offline && usesOpenRouter(routed) && process.env.OPENROUTER_API_KEY) {
       const funds = await openRouterFunds(process.env.OPENROUTER_API_KEY);
-      const exhausted = funds.available !== null && funds.available < 1;
+      const verdict = fundsVerdict(funds);
       checks.push({
         name: "środki OpenRouter",
-        status: funds.available === null ? "WARN" : exhausted ? "BRAK" : "OK",
-        detail: funds.available === null ? `nieznane (${funds.notes.join("; ")})` : describeFunds(funds),
-        ...(exhausted
-          ? { fix: "podnieś limit klucza (openrouter.ai → Settings → Keys) albo doładuj konto — próby skończyłyby się na \"requires more credits\"" }
-          : {}),
+        status: verdict.level === "refuse" ? "BRAK" : "OK",
+        detail: verdict.message,
       });
     }
   } else if (presentKeys.length === 0) {
@@ -439,7 +472,7 @@ export function lineEndingsCheck(root: string, state: LineEndingsState = readLin
       detail: `.bench-kit/docker/trial.sh ma CRLF (core.autocrlf=${state.autocrlf || "nieustawione"}) — każda próba padnie na \`bash\\r\``,
       fix:
         "dodaj .gitattributes z `* text=auto eol=lf` (jest w template'cie, `10x bench-kit update`), " +
-        "przepisz pliki: `git checkout -- .bench-kit evaluation-pool`, potem usuń obrazy `bench-base*` i `bench-task-*` (zbudowane z CRLF)",
+        "przepisz pliki: `git checkout -- .bench-kit evaluation-pool`, potem usuń obrazy `bench-base*`, `bench-cli-*`, `bench-task-*` i `bench-attempt-*` (zbudowane z CRLF)",
     };
   }
   if (state.autocrlf === "true" && !state.gitattributesLf) {

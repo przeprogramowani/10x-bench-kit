@@ -157,7 +157,7 @@ export async function calibrateCommand(args: string[]): Promise<number> {
         const index = nextJob++;
         const job = jobs[index];
         if (!job) return;
-        const verdict = await judgeTrial(judgeModel, taskPrompt, job.patchDiff, rubricText, { maxTokens: config.judge.max_tokens });
+        const verdict = await judgeTrial(judgeModel, taskPrompt, job.patchDiff, rubricText, { maxTokens: config.judge.max_tokens, subscription: config.judge.mode === "subscription" && judgeModel === config.judge.model ? { root } : undefined });
         for (const usage of [verdict.usage, verdict.first_attempt?.usage]) {
           if (typeof usage?.cost_usd === "number") {
             judgeCostUsd += usage.cost_usd;

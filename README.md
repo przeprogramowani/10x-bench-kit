@@ -13,9 +13,9 @@ machine or a VPS with a container engine. GitHub Actions handles
 readiness checks and optional leaderboard publication. Paid execution
 stays on the measurement host.
 
-Trials run in one of three agent CLIs ("harnesses"), all preinstalled in
-the trial image at pinned versions: **OpenCode**, **Claude Code**, and
-**OpenAI Codex CLI**. The harness is part of the model id, so the same
+Trials run in one of four agent CLIs ("harnesses"), each at a pinned
+version in its own image: **OpenCode**, **Claude Code**,
+**OpenAI Codex CLI** and **Google Antigravity** (subscription only). The harness is part of the model id, so the same
 model in two CLIs shows up as two contestants:
 
 | Model id in `defaults.models` | Runs in | Key |
@@ -52,26 +52,62 @@ model_profiles:
   sonnet-api: { model: "claude-code:claude-sonnet-5", auth: api_key }
   sonnet-sub: { model: "claude-code:claude-sonnet-5", auth: subscription }
   codex-sub: { model: "codex:gpt-5.1-codex", auth: subscription }
+  gemini-sub: { model: "antigravity:gemini-4-neon-high", auth: subscription }
 
 defaults:
   models: [sonnet-api, "codex:gpt-5.1-codex"]
 ```
 
 Both `defaults.models` and `--models` accept a mix of profile names and
-direct IDs. To compare routes without spending money, ask your agent for a plan.
+direct IDs. Antigravity accepts native Gemini IDs from `agy models` with
+`auth: subscription`. Use a different underlying model for judging.
 
-> Use bench-evaluate to dry-run sonnet-api, sonnet-sub, codex-sub and
-> codex:gpt-5.1-codex. Show the CLI, auth and projected spend for each.
+### Run and confirm
 
-**Subscription profiles are for planning only.** Only native Claude Code
-and Codex support this simulation. A dry run assumes full coverage.
-It cannot verify login, remaining quota or overage protection. If any
-pending trial uses a subscription, live execution refuses the whole plan
-before dispatch. There is no automatic API fallback. A subscription in
-`defaults.models` also makes `bench doctor` flag the default matrix as
-unready. Keep `judge.model` a separate, concrete API model ID.
+Run `bench login codex`, `bench login claude-code` or `bench login antigravity`
+for each subscription CLI you use. Choose a subscription login (personal
+Google OAuth for Antigravity), then exit the CLI before starting any work.
+The runner stores the login in a dedicated engine volume named
+`bench-subscription-<cli>`. The volume holds credentials only: the CLI
+comes from its own image, and the runner downloads the pinned Antigravity
+binary on the host and verifies its checksum before building that image.
+Repeat login after expiry.
 
-Keep credentials in the host environment. Each trial receives the selected
+Use trusted tasks and repositories only. Processes inside the container can
+read its dedicated login. The volume is mounted read-only. Each trial and
+judge gets a disposable copy, so refreshed credentials do not persist.
+No host login is mounted and the runner never falls back to an API key.
+
+To use a subscription judge, replace the existing judge model and mode.
+
+```yaml
+judge:
+  mode: subscription
+  model: "antigravity:gemini-4-neon-high"
+```
+
+The same mode accepts native `codex:` and `claude-code:` IDs. The judge
+runs in a separate container with the prompt, diff and rubric on stdin.
+CLI judges have a five-minute timeout. API-only `max_tokens` does not apply.
+Changing the judge or its mode starts a new comparison era.
+
+Run `bench run --models sonnet-sub,codex-sub` to check the selected jobs.
+The checkpoint verifies configuration, task evidence, engine, required keys,
+login volumes and positive OpenRouter funds when used, including the judge.
+It reports **NOT READY** with every blocker found in one pass or **READY**
+with the missing attempts and any subscription usage. Check provider
+settings for overages.
+A volume alone cannot establish that the login is current or quota remains.
+
+Confirm at the terminal to start. In chat, the agent waits for approval
+and repeats the command with the displayed `--confirm <code>`. For scripts,
+`bench run --json` prints one JSON object (`status`, `code`, `blockers`,
+attempts and tasks) and exits with 10 when READY and awaiting
+confirmation, 1 when NOT READY, or 3 when OpenRouter funds are among the blockers. Changes to
+the selected work invalidate the code. `bench attempt` and `bench evaluate`
+are direct execution commands and do not prompt.
+
+Keep API keys in the host environment. Each API trial receives the selected
 provider key. Codex prefers `CODEX_API_KEY` over `OPENAI_API_KEY`. For a
 custom OpenCode provider such as `acme/model`, use `ACME_API_KEY`.
 Choose a name starting with a lowercase letter, followed by lowercase
@@ -80,13 +116,11 @@ Reuse it for top-ups. Changing the model or auth requires a new name.
 Pricing entries can use either the profile name or the concrete model ID,
 with the profile taking precedence.
 
-The budget uses estimated incremental spend (`paid_usd`). Comparable
-`cost_usd` drives cost per pass. Judge charges and fixed plan fees are
-outside the trial budget. A missing paid estimate blocks a capped plan.
+The supervisor tracks known trial charges during execution. Unconfirmed
+subscription charges stay unknown. Judge fees and subscription overages
+are outside the limit. In-flight usage can exceed the limit before a stop.
+Comparable API-equivalent `cost_usd` drives cost per pass.
 
-For OpenRouter, the runner also checks the remaining key limit and
-account credits against projected OpenRouter trial spend. It warns if
-the balance is unavailable. An OpenRouter judge also needs funds.
 If an infrastructure or provider failure pauses the queue, ask the agent
 to inspect the cause before resuming.
 
@@ -94,7 +128,7 @@ to inspect the cause before resuming.
 
 You need [10xCLI](https://github.com/przeprogramowani/10x-cli), an AI coding
 tool that supports the installed skills, Docker or Podman, Node.js 26 or newer, and
-provider API keys in your shell environment.
+provider keys or dedicated subscription logins.
 
 From your product repository, create a benchmark instance next to it:
 
@@ -135,7 +169,7 @@ needs them.
 | Concept | Skill | Example prompts | What you get |
 |---|---|---|---|
 | **Create task** — what we measure | [bench-create-task](.agents/skills/bench-create-task/SKILL.md) | “Use bench-create-task.” · “Use bench-create-task to turn PR #412 into a task.” · “Use bench-create-task to build the pending backlog.” | Tasks taken from your real work, in a short conversation. Name a PR or commit and the agent finds it and confirms it with you; name nothing and a cheap subagent reviews the last quarter and proposes 3–5 candidates (a bugfix, a feature, a refactor) for you to pick from. A merged change with tests becomes a task, with its tests as the hidden grader. Orders tied to a decision land in `tasks/backlog.md`. Building is static (task files, rubric, `reports/<task>-build.md`, a green `bench validate`); the first run checks both the pin and merged commit before paying for attempts. |
-| **Evaluate** — run models and judge them | [bench-evaluate](.agents/skills/bench-evaluate/SKILL.md) | “Use bench-evaluate to compare our configured models within the budget.” · “A new model came out — measure it against what we use.” | Preflight (setup, keys, engine), preserved attempts, PR tasks verified against the pin and merged commit, evaluation with guards plus an API judge on the diff, estimated paid spend, pass counts per task × model. |
+| **Evaluate** — run models and judge them | [bench-evaluate](.agents/skills/bench-evaluate/SKILL.md) | “Use bench-evaluate to compare our configured models within the budget.” · “A new model came out — measure it against what we use.” | Preflight (setup, keys, engine), preserved attempts, PR tasks verified against the pin and merged commit, evaluation with guards plus the configured judge on the diff, recorded spend, pass counts per task × model. |
 | **Analysis** — what it means | [bench-analysis](.agents/skills/bench-analysis/SKILL.md) | “Use bench-analysis to show which model and tool we should use for bugfixes.” · “Why did model X fail here?” | An agent-supported analysis in conversation, ending in a one-page HTML verdict. It covers pass rate with uncertainty, cost per acceptable result and review burden; class × model comparisons that count tasks, not trials; whether a difference is actually resolved; and what your task set can resolve and how many tasks a closer call needs. |
 
 **Why mining matters:** comparing two models on the same tasks resolves
@@ -155,7 +189,7 @@ flat list of paths. If you configure leaderboard publication, pushing
 committed results triggers its rebuild.
 
 The configured `defaults.max_cost_usd` limits the measurement run.
-Skills project paid spend before execution and report it afterwards.
+The runner checks access before launch and tracks spend during execution.
 A charge marked `estimate` uses model prices. Check the provider invoice
 for the amount billed.
 Raising the budget requires your approval.
@@ -178,7 +212,7 @@ comparisons for that review.
 `.bench-tmp/proofs/` while task, guards, commits, environment image,
 context policy and resource settings match. Explicit validation refreshes
 it. A missing SHA blocks PR tasks. Tasks without a PR reference retain
-the pin-only workflow. Dry runs still require no containers.
+the pin-only workflow.
 
 For Node projects, verification checks numeric Node majors and exact
 npm, pnpm or Yarn versions declared in `packageManager`. The project
