@@ -28,9 +28,17 @@
  *
  * Użycie:
  *   node mine-prs.mjs --repo .repos/<nazwa> [--ref origin/HEAD] [--since 365]
- *        [--max-files 12] [--max-lines 800] [--limit 30] [--all] [--json] [--jobs <n>] [--no-cache]
+ *        [--profile quick|compare] [--max-files <n>] [--max-lines <n>] [--limit 30] [--all] [--json]
+ *        [--jobs <n>] [--no-cache]
  *   node mine-prs.mjs --repo .repos/<nazwa> show <sha> [--json]
  *   node mine-prs.mjs --repo .repos/<nazwa> emit <sha> --out <dir>
+ *
+ * Profil (--profile): `quick` (domyślny) — małe zadania, limit 12 plików
+ * i 800 linii kodu, M przed S przed L. `compare` — zadania, które mają
+ * rozróżnić modele: limit 20 plików i 1500 linii, najpierw zmiany szerokie
+ * (3+ pliki kodu, M albo L). Jawne --max-files / --max-lines wygrywają.
+ * Rozmiar to nie trudność: duża zmiana bywa kilkoma zadaniami naraz, więc
+ * ocenia ją człowiek albo agent (MINING.md §2).
  *
  * Formaty merge'y: GitHub (`Merge pull request #N from …`, squash `… (#N)`),
  * GitLab (`Merge branch 'x' into 'y'` + `See merge request grupa/projekt!N`
@@ -73,7 +81,16 @@ if (!repo) {
   console.error("usage: mine-prs.mjs --repo .repos/<nazwa> [scan|show <sha>|emit <sha> --out <dir>] [opcje]");
   process.exit(2);
 }
-const VALUED = new Set(["--repo", "--ref", "--since", "--max-files", "--max-lines", "--limit", "--out", "--jobs"]);
+const PROFILES = {
+  quick: { max_files: 12, max_lines: 800 },
+  compare: { max_files: 20, max_lines: 1500 },
+};
+const profile = flag("--profile", "quick");
+if (!Object.hasOwn(PROFILES, profile)) {
+  console.error(`mine-prs: nieznany --profile "${profile}" (dozwolone: ${Object.keys(PROFILES).join(", ")})`);
+  process.exit(2);
+}
+const VALUED = new Set(["--repo", "--ref", "--since", "--profile", "--max-files", "--max-lines", "--limit", "--out", "--jobs"]);
 const positional = [];
 for (let i = 0; i < args.length; i++) {
   if (VALUED.has(args[i])) i++;
@@ -846,11 +863,14 @@ if (mode === "scan") {
       );
     }
   }
-  const maxFiles = Number(flag("--max-files", "12"));
-  const maxLines = Number(flag("--max-lines", "800"));
+  const maxFiles = Number(flag("--max-files", String(PROFILES[profile].max_files)));
+  const maxLines = Number(flag("--max-lines", String(PROFILES[profile].max_lines)));
   const limit = Number(flag("--limit", "30"));
   const metas = parseMeta(git("log", "--first-parent", "--no-show-signature", `--since=${sinceDate}`, META_FORMAT, ref));
   const all = [];
+  // Zmiany, które odpadły WYŁĄCZNIE za rozmiar: bez tej liczby użytkownik nie
+  // wie, że większość jego pracy nie weszła na listę.
+  const excludedBySize = { total: 0, fit_compare: 0 };
   for (const meta of metas) {
     let c;
     try {
@@ -859,8 +879,14 @@ if (mode === "scan") {
       if (e instanceof MineError) continue; // korzeń / granica płytkiego klonu
       throw e;
     }
+    const usable = c.excluded.length === 0;
     if (c.src_files.length > maxFiles) c.excluded.push(`>${maxFiles} plików kodu`);
     if (c.src_lines > maxLines) c.excluded.push(`>${maxLines} linii kodu`);
+    if (usable && c.excluded.length) {
+      excludedBySize.total++;
+      const { max_files, max_lines } = PROFILES.compare;
+      if (c.src_files.length <= max_files && c.src_lines <= max_lines) excludedBySize.fit_compare++;
+    }
     all.push(c);
   }
   // Sprzężenie tylko dla tych, którzy przeszli tanie wykluczenia — to jest
@@ -934,21 +960,34 @@ if (mode === "scan") {
   const maintenance = (c) => MAINTENANCE.test(c.title) || c.class_hint === "test-only";
   const wideCoupling = (c) => (c.coupled?.length ?? 0) > MAX_PROMPT_NAMES;
   const sizeRank = { M: 0, S: 1, L: 2 };
+  // `compare`: zmiana w 3+ plikach wyżej niż sprzężenie, bo szerokie zmiany
+  // z natury wprowadzają więcej nazw. Wśród szerokich M i L są równe.
+  const BROAD_FILES = 3;
+  const broad = (c) => c.size !== "S" && c.src_files.length >= BROAD_FILES;
+  const breadthRank = (c) => (profile === "compare" && broad(c) ? 0 : 1);
+  const sizeOrder = (c) => (breadthRank(c) === 0 ? 0 : sizeRank[c.size]);
   const ranked = all
     .filter((c) => has("--all") || c.excluded.length === 0)
     .sort(
       (a, b) =>
         (a.excluded.length > 0) - (b.excluded.length > 0) ||
         maintenance(a) - maintenance(b) ||
+        breadthRank(a) - breadthRank(b) ||
         wideCoupling(a) - wideCoupling(b) ||
-        sizeRank[a.size] - sizeRank[b.size] ||
+        sizeOrder(a) - sizeOrder(b) ||
         b.date.localeCompare(a.date),
     )
     .slice(0, limit);
   if (has("--json")) {
-    console.log(JSON.stringify({ repo: resolve(repo), scanned: all.length, candidates: ranked }, null, 2));
+    const limits = { max_files: maxFiles, max_lines: maxLines };
+    console.log(JSON.stringify({ repo: resolve(repo), profile, limits, scanned: all.length, excluded_by_size: excludedBySize, candidates: ranked }, null, 2));
   } else {
-    console.log(`mine-prs: ${all.length} zmian w historii (${since} dni), kandydatów: ${ranked.length}${has("--all") ? " (z wykluczonymi)" : ""}\n`);
+    console.log(`mine-prs: ${all.length} zmian w historii (${since} dni), profil ${profile}, kandydatów: ${ranked.length}${has("--all") ? " (z wykluczonymi)" : ""}`);
+    if (excludedBySize.total) {
+      const fit = excludedBySize.fit_compare ? `, z tego ${excludedBySize.fit_compare} mieści się w --profile compare` : "";
+      console.log(`odrzucone tylko za rozmiar (>${maxFiles} plików albo >${maxLines} linii kodu): ${excludedBySize.total}${fit}`);
+    }
+    console.log("");
     for (const c of ranked) {
       const coupling = !c.test_files.length
         ? "bez testów"
@@ -959,7 +998,7 @@ if (mode === "scan") {
             : NO_COUPLING;
       console.log(
         `${c.sha.slice(0, 10)} ${prLabel(c.pr).padEnd(6)} ${c.size} ${String(c.class_hint ?? "?").padEnd(11)} ` +
-          `${c.src_files.length} kod / ${c.test_files.length} test  ${c.title.slice(0, 70)}`,
+          `${c.src_files.length} kod / ${c.test_files.length} test / ${c.src_lines} linii  ${c.title.slice(0, 70)}`,
       );
       const shape = c.shape?.length ? ` | kształt: ${shapeSummary(c.shape)}` : "";
       console.log(`             ${coupling}${shape}${c.excluded.length ? ` | wykluczony: ${c.excluded.join(", ")}` : ""}`);
