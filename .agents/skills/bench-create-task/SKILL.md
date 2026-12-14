@@ -78,12 +78,11 @@ for:
    - **The user named one:** resolve it to a merged commit (MINING.md
      §1), show SHA, title, date, files, tests yes/no and coupling, and
      ask "is this the one?".
-   - **The user named nothing:** settle the profile (`quick` for a first
-     check, `compare` for larger tasks that tell models apart), then one
-     cheap subagent proposes 3–5 candidates from the last quarter
-     (MINING.md §2). Show one table with size and expected difficulty,
-     say how many changes were left out for size only, and ask: all, a
-     subset, or something else?
+   - **The user named nothing:** one cheap subagent proposes 3–5
+     candidates from the last quarter, harder ones first (MINING.md §2).
+     Show one table with size and expected difficulty, say how many
+     changes were left out for size only, and ask: all, a subset, or
+     something else?
 3. **Write orders.** For each accepted change: coupling decision
    (MINING.md §3), then one entry in `tasks/backlog.md` per
    BACKLOG_TEMPLATE.md. Propose Class and Decision for the whole batch

@@ -14,7 +14,7 @@ history, so they exist on the remote.
 ## The scanner — `mine-prs.mjs`
 
 ```
-node <skills>/bench-create-task/mine-prs.mjs --repo .repos/<name> [--ref origin/HEAD] [--since 90] [--profile quick|compare] [--limit 30] [--json]
+node <skills>/bench-create-task/mine-prs.mjs --repo .repos/<name> [--ref origin/HEAD] [--since 90] [--limit 30] [--json]
 node <skills>/bench-create-task/mine-prs.mjs --repo .repos/<name> show <sha> [--json]
 node <skills>/bench-create-task/mine-prs.mjs --repo .repos/<name> emit <sha> --out <dir>
 ```
@@ -26,23 +26,18 @@ shows the excluded ones with reasons). Per candidate: PR number,
 size S/M/L, a class hint, **coupling**, i.e. the names the change
 *introduces* that its tests *use*, and **shape**: added test lines that
 pin call order or counts, error text or copy the change introduced, DOM
-structure, snapshots (§3). Product work ranks above maintenance, low
-coupling above high, M/S above L, recent above old. `show` prints one
-candidate in full, shape lines with file:line; `emit` extracts it for
-the build (BUILD.md step 1).
+structure, snapshots (§3). Product work ranks above maintenance, M/L
+changes in 3+ code files above the rest, low coupling above high, M/L
+above S, recent above old. `show` prints one candidate in full, shape
+lines with file:line; `emit` extracts it for the build (BUILD.md
+step 1).
 
-**Profiles** set the size limits and the ranking. Explicit
-`--max-files` / `--max-lines` override them:
-
-| `--profile` | For | Limits (code) | Ranking |
-|---|---|---|---|
-| `quick` (default) | the first tasks, checking that the setup works | 12 files, 800 lines | M, then S, then L |
-| `compare` | telling models apart | 20 files, 1500 lines | M or L changes in 3+ files first, then as `quick` |
-
-`excluded_by_size` in the output counts changes that would qualify but
-for their size (`total`) and how many of them fit `compare`
-(`fit_compare`). Always tell the user this number: in a repo with large
-PRs it can be most of their work.
+Larger changes come first because every model tends to pass the small
+ones, and a tie says nothing about which model to use. The limits are
+20 code files and 1500 code lines (`--max-files`, `--max-lines`).
+`excluded_by_size` counts the changes that would qualify but for those
+limits. Always tell the user this number: in a repo with large PRs it
+can be most of their work.
 
 ## 1. The user named a change
 
@@ -61,15 +56,13 @@ searched and offer §2. A change without tests can't become a task.
 
 ## 2. The user named nothing
 
-Pick the profile first. Unless the user already said what the tasks are
-for, ask once: **a quick check** (small tasks, cheap, good for a first
-run; the default) or **a model comparison** (larger tasks, which cost
-more and time out more often). Suggest `compare` when existing results
-sit at the ceiling, i.e. every model passes every task.
+Propose the harder changes when the repo has them. Don't ask the user to
+choose a level; small changes only fill the list when there aren't
+enough harder ones, and then say so.
 
 One subagent on a cheap model (`model: sonnet` in Claude Code, a mini
 or Flash model elsewhere) runs `mine-prs.mjs --repo .repos/<name>
---since 90 --profile <profile> --limit 30 --json` and returns **3–5
+--since 90 --limit 30 --json` and returns **3–5
 candidates**, at least one bugfix, one feature and one refactor when
 the quarter has them. One row each: SHA, PR, title, kind, size with
 code files and lines, coupling count, expected difficulty (below), one
@@ -81,7 +74,8 @@ propose those again). It prefers:
 - uncoupled or lightly coupled tests that assert effects rather than
   call sequences or exact strings (two correct implementations pass
   them alike);
-- in `quick`, S/M size; in `compare`, M/L changes in 3+ files;
+- `medium` or `high` expected difficulty (below), usually M/L changes in
+  3+ files;
 - one intent per change. L changes are often several intents in one PR:
   read the title, description and file list, and drop a change whose
   request needs an "and also";

@@ -28,17 +28,14 @@
  *
  * Użycie:
  *   node mine-prs.mjs --repo .repos/<nazwa> [--ref origin/HEAD] [--since 365]
- *        [--profile quick|compare] [--max-files <n>] [--max-lines <n>] [--limit 30] [--all] [--json]
- *        [--jobs <n>] [--no-cache]
+ *        [--max-files 20] [--max-lines 1500] [--limit 30] [--all] [--json] [--jobs <n>] [--no-cache]
  *   node mine-prs.mjs --repo .repos/<nazwa> show <sha> [--json]
  *   node mine-prs.mjs --repo .repos/<nazwa> emit <sha> --out <dir>
  *
- * Profil (--profile): `quick` (domyślny) — małe zadania, limit 12 plików
- * i 800 linii kodu, M przed S przed L. `compare` — zadania, które mają
- * rozróżnić modele: limit 20 plików i 1500 linii, najpierw zmiany szerokie
- * (3+ pliki kodu, M albo L). Jawne --max-files / --max-lines wygrywają.
- * Rozmiar to nie trudność: duża zmiana bywa kilkoma zadaniami naraz, więc
- * ocenia ją człowiek albo agent (MINING.md §2).
+ * Ranking woli zmiany szerokie (3+ pliki kodu, M albo L): małe zadania
+ * zwykle przechodzi każdy model, więc nie rozróżniają modeli. Małe zostają
+ * na liście, niżej. Rozmiar to nie trudność: duża zmiana bywa kilkoma
+ * zadaniami naraz, więc ocenia ją człowiek albo agent (MINING.md §2).
  *
  * Formaty merge'y: GitHub (`Merge pull request #N from …`, squash `… (#N)`),
  * GitLab (`Merge branch 'x' into 'y'` + `See merge request grupa/projekt!N`
@@ -81,16 +78,7 @@ if (!repo) {
   console.error("usage: mine-prs.mjs --repo .repos/<nazwa> [scan|show <sha>|emit <sha> --out <dir>] [opcje]");
   process.exit(2);
 }
-const PROFILES = {
-  quick: { max_files: 12, max_lines: 800 },
-  compare: { max_files: 20, max_lines: 1500 },
-};
-const profile = flag("--profile", "quick");
-if (!Object.hasOwn(PROFILES, profile)) {
-  console.error(`mine-prs: nieznany --profile "${profile}" (dozwolone: ${Object.keys(PROFILES).join(", ")})`);
-  process.exit(2);
-}
-const VALUED = new Set(["--repo", "--ref", "--since", "--profile", "--max-files", "--max-lines", "--limit", "--out", "--jobs"]);
+const VALUED = new Set(["--repo", "--ref", "--since", "--max-files", "--max-lines", "--limit", "--out", "--jobs"]);
 const positional = [];
 for (let i = 0; i < args.length; i++) {
   if (VALUED.has(args[i])) i++;
@@ -863,14 +851,14 @@ if (mode === "scan") {
       );
     }
   }
-  const maxFiles = Number(flag("--max-files", String(PROFILES[profile].max_files)));
-  const maxLines = Number(flag("--max-lines", String(PROFILES[profile].max_lines)));
+  const maxFiles = Number(flag("--max-files", "20"));
+  const maxLines = Number(flag("--max-lines", "1500"));
   const limit = Number(flag("--limit", "30"));
   const metas = parseMeta(git("log", "--first-parent", "--no-show-signature", `--since=${sinceDate}`, META_FORMAT, ref));
   const all = [];
   // Zmiany, które odpadły WYŁĄCZNIE za rozmiar: bez tej liczby użytkownik nie
   // wie, że większość jego pracy nie weszła na listę.
-  const excludedBySize = { total: 0, fit_compare: 0 };
+  let excludedBySize = 0;
   for (const meta of metas) {
     let c;
     try {
@@ -882,11 +870,7 @@ if (mode === "scan") {
     const usable = c.excluded.length === 0;
     if (c.src_files.length > maxFiles) c.excluded.push(`>${maxFiles} plików kodu`);
     if (c.src_lines > maxLines) c.excluded.push(`>${maxLines} linii kodu`);
-    if (usable && c.excluded.length) {
-      excludedBySize.total++;
-      const { max_files, max_lines } = PROFILES.compare;
-      if (c.src_files.length <= max_files && c.src_lines <= max_lines) excludedBySize.fit_compare++;
-    }
+    if (usable && c.excluded.length) excludedBySize++;
     all.push(c);
   }
   // Sprzężenie tylko dla tych, którzy przeszli tanie wykluczenia — to jest
@@ -951,41 +935,39 @@ if (mode === "scan") {
   }
   // Ranking: praca produktowa (feat/fix/perf/refactor) przed utrzymaniową
   // (ci/chore/build/docs/style/test) — decyzje routingu dotyczą tej pierwszej.
-  // Potem sprzężenie do MAX_PROMPT_NAMES nazw (prompt poda je dosłownie —
-  // typowy feature PR ma 1–3) przed szerszym; potem rozmiar M > S > L,
-  // świeżość. Sprzężenie jako twarde "na koniec" chowało większość
+  // Potem zmiany szerokie (3+ pliki kodu, M albo L) przed resztą, bo to one
+  // rozróżniają modele. Potem sprzężenie do MAX_PROMPT_NAMES nazw (prompt
+  // poda je dosłownie — typowy feature PR ma 1–3) przed szerszym; potem
+  // większe przed małymi, świeżość. Sprzężenie jako twarde "na koniec" chowało większość
   // prawdziwych featurów za drobnymi zmianami bez sprzężenia.
   const MAX_PROMPT_NAMES = 3;
   const MAINTENANCE = /^(ci|chore|build|docs|style|test)(\(|!|:)/i;
   const maintenance = (c) => MAINTENANCE.test(c.title) || c.class_hint === "test-only";
   const wideCoupling = (c) => (c.coupled?.length ?? 0) > MAX_PROMPT_NAMES;
-  const sizeRank = { M: 0, S: 1, L: 2 };
-  // `compare`: zmiana w 3+ plikach wyżej niż sprzężenie, bo szerokie zmiany
-  // z natury wprowadzają więcej nazw. Wśród szerokich M i L są równe.
+  // Szerokość przed sprzężeniem, bo szerokie zmiany z natury wprowadzają
+  // więcej nazw. M i L są równe: sama długość nie czyni zadania trudniejszym.
   const BROAD_FILES = 3;
-  const broad = (c) => c.size !== "S" && c.src_files.length >= BROAD_FILES;
-  const breadthRank = (c) => (profile === "compare" && broad(c) ? 0 : 1);
-  const sizeOrder = (c) => (breadthRank(c) === 0 ? 0 : sizeRank[c.size]);
+  const small = (c) => c.size === "S";
+  const narrow = (c) => small(c) || c.src_files.length < BROAD_FILES;
   const ranked = all
     .filter((c) => has("--all") || c.excluded.length === 0)
     .sort(
       (a, b) =>
         (a.excluded.length > 0) - (b.excluded.length > 0) ||
         maintenance(a) - maintenance(b) ||
-        breadthRank(a) - breadthRank(b) ||
+        narrow(a) - narrow(b) ||
         wideCoupling(a) - wideCoupling(b) ||
-        sizeOrder(a) - sizeOrder(b) ||
+        small(a) - small(b) ||
         b.date.localeCompare(a.date),
     )
     .slice(0, limit);
   if (has("--json")) {
     const limits = { max_files: maxFiles, max_lines: maxLines };
-    console.log(JSON.stringify({ repo: resolve(repo), profile, limits, scanned: all.length, excluded_by_size: excludedBySize, candidates: ranked }, null, 2));
+    console.log(JSON.stringify({ repo: resolve(repo), limits, scanned: all.length, excluded_by_size: excludedBySize, candidates: ranked }, null, 2));
   } else {
-    console.log(`mine-prs: ${all.length} zmian w historii (${since} dni), profil ${profile}, kandydatów: ${ranked.length}${has("--all") ? " (z wykluczonymi)" : ""}`);
-    if (excludedBySize.total) {
-      const fit = excludedBySize.fit_compare ? `, z tego ${excludedBySize.fit_compare} mieści się w --profile compare` : "";
-      console.log(`odrzucone tylko za rozmiar (>${maxFiles} plików albo >${maxLines} linii kodu): ${excludedBySize.total}${fit}`);
+    console.log(`mine-prs: ${all.length} zmian w historii (${since} dni), kandydatów: ${ranked.length}${has("--all") ? " (z wykluczonymi)" : ""}`);
+    if (excludedBySize) {
+      console.log(`odrzucone tylko za rozmiar (>${maxFiles} plików albo >${maxLines} linii kodu): ${excludedBySize}`);
     }
     console.log("");
     for (const c of ranked) {

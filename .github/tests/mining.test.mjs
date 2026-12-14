@@ -63,10 +63,10 @@ test("mine-prs: skan równoległy i z cache'em = skan szeregowy", () => {
   }
 });
 
-// Profil: quick woli małe zmiany, compare szerokie (3+ pliki, M/L) i ma wyższe
-// limity. Oba mówią, ile zmian odpadło wyłącznie za rozmiar.
-test("mine-prs: --profile zmienia limity i ranking, odrzuceni za rozmiar są policzeni", () => {
-  const dir = mkdtempSync(join(tmpdir(), "mine-profile-"));
+// Ranking woli zmiany szerokie (3+ pliki, M/L), małe zostają niżej na liście.
+// Skan mówi, ile zmian odpadło wyłącznie za rozmiar.
+test("mine-prs: większe zmiany pierwsze, odrzuceni za rozmiar są policzeni", () => {
+  const dir = mkdtempSync(join(tmpdir(), "mine-size-"));
   const git = (...a) =>
     execFileSync("git", ["-C", dir, "-c", "user.email=t@t", "-c", "user.name=t", "-c", "core.autocrlf=false", ...a], { encoding: "utf8" });
   const write = (path, text) => {
@@ -89,32 +89,23 @@ test("mine-prs: --profile zmienia limity i ranking, odrzuceni za rozmiar są pol
     write("src/base.ts", "export const base = 1;\n");
     git("add", "-A");
     git("commit", "-qm", "chore: init");
-    change("small", 1, 10); // S
     change("broad", 4, 80); // 320 linii, 4 pliki
+    change("large", 15, 60); // 900 linii, 15 plików
     change("medium", 1, 100); // M w jednym pliku
-    change("large", 15, 60); // 900 linii, 15 plików: poza quick, w compare
-    change("huge", 30, 60); // 1800 linii, 30 plików: poza oboma
+    change("small", 1, 10); // S, najświeższa z kandydatów
+    change("huge", 30, 60); // 1800 linii, 30 plików: ponad limit
     change("untested", 30, 60, false); // odpada też za brak testów
 
-    const quick = json();
-    assert.equal(quick.profile, "quick");
-    assert.deepEqual(quick.limits, { max_files: 12, max_lines: 800 });
-    assert.deepEqual(titles(quick), ["medium", "small", "broad"]);
-    assert.deepEqual(quick.excluded_by_size, { total: 2, fit_compare: 1 });
+    const scan = json();
+    assert.deepEqual(scan.limits, { max_files: 20, max_lines: 1500 });
+    assert.deepEqual(titles(scan).slice(0, 2).sort(), ["broad", "large"]);
+    assert.deepEqual(titles(scan).slice(2), ["medium", "small"]);
+    assert.equal(scan.excluded_by_size, 1);
+    assert.match(run(), /odrzucone tylko za rozmiar.*: 1\n/);
 
-    const compare = json("--profile", "compare");
-    assert.deepEqual(compare.limits, { max_files: 20, max_lines: 1500 });
-    assert.deepEqual(titles(compare).slice(0, 2).sort(), ["broad", "large"]);
-    assert.deepEqual(titles(compare).slice(2), ["medium", "small"]);
-    assert.deepEqual(compare.excluded_by_size, { total: 1, fit_compare: 0 });
-
-    // Jawny limit wygrywa z profilem.
-    const widened = json("--profile", "compare", "--max-files", "40", "--max-lines", "3000");
+    const widened = json("--max-files", "40", "--max-lines", "3000");
     assert.deepEqual(widened.limits, { max_files: 40, max_lines: 3000 });
-    assert.equal(widened.excluded_by_size.total, 0);
-
-    assert.match(run(), /odrzucone tylko za rozmiar.*: 2, z tego 1 mieści się w --profile compare/);
-    assert.throws(() => run("--profile", "hard"), (e) => e.status === 2 && /--profile/.test(e.stderr));
+    assert.equal(widened.excluded_by_size, 0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
