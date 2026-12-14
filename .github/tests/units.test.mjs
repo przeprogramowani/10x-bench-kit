@@ -1337,6 +1337,9 @@ test("READY waits for confirmation and rejects a changed task", { skip: process.
   assert.deepEqual(result.judge, { model: "antigravity:gemini-4-neon", mode: "subscription" });
   assert.equal(result.subscription, true);
   assert.deepEqual(result.blockers, []);
+  // The Antigravity judge's quota is informational: unreadable here, and READY anyway.
+  assert.deepEqual(result.quota.map(q => [q.profile, q.unverified !== null]), [["judge", true]]);
+  assert.match(json.stderr, /Antigravity quota — judge: quota unverified/);
   assert.match(json.stderr, /READY — 1 attempt/);
   writeFileSync(join(task, "prompt.md"), "changed");
   assert.match(benchCli([...args, "--confirm", code]).stderr, /Confirmation does not match/);
@@ -1643,4 +1646,227 @@ test("reclassify: zachowane zawieszenie po wyniku → zakończona, ze śladem; o
   refuse({ attempt: { ...stalled, failure_kind: "timeout", infra_failure: false } }, /nie jest zawieszenie/);
   refuse({ metricsJson: { tokens: { input: 1, output: 1 }, incomplete: true } }, /niekompletny/);
   refuse({ metricsJson: { cost_usd: null, tokens: { input: 1, output: 1 } } }, /result_subtype/);
+});
+
+// --- Antigravity quota -----------------------------------------------------------------------
+// Fixtures: trimmed output of the pinned agy 1.5.30 (.github/tests/fixtures/antigravity/).
+// Event shapes and error strings are verbatim; tool lists, parameters and reply text are shortened.
+const AGY = join(ROOT, ".github", "tests", "fixtures", "antigravity");
+const agyFixture = (name) => readFileSync(join(AGY, name), "utf8");
+const agyResult = (result, steps = 0) => [
+  JSON.stringify({ event: "init", init: { model: "gemini-4-neon" } }),
+  ...Array.from({ length: steps }, (_, i) => JSON.stringify({ event: "step_update", step_update: { step_index: i + 1, state: "DONE", step_type: "tool", tool_name: "read_file" } })),
+  JSON.stringify({ event: "result", result }),
+].join("\n") + "\n";
+const NOTICE = "Individual quota reached. Please upgrade your subscription to increase your limits.";
+
+test("antigravity quota: reset durations, combinations and unreadable values", async () => {
+  const { parseResetIn, resetAt } = await lib("antigravity-quota.ts");
+  const cases = [
+    [`${NOTICE} Resets in 5s.`, 5000],
+    [`${NOTICE} Resets in 14s. (response may be truncated)`, 14000],
+    ["Resets in 3h12m", (3 * 60 + 12) * 60000],
+    ["Resets in 3h6m59s.", ((3 * 60 + 6) * 60 + 59) * 1000],
+    ["Resets in 124h22m23s.", ((124 * 60 + 22) * 60 + 23) * 1000],
+    ["Resets in 2d3h.", (2 * 24 + 3) * 3600000],
+    ["Resets in 45m", 45 * 60000],
+    ["Resets in soon.", null],
+    ["Resets in 5 seconds.", null],
+    [NOTICE, null],
+  ];
+  for (const [text, ms] of cases) assert.equal(parseResetIn(text), ms, text);
+  const now = Date.UTC(2026, 11, 14, 14, 3, 49);
+  assert.equal(resetAt("Resets in 5s.", now), "2026-12-14T14:03:54.000Z");
+  assert.equal(resetAt("Resets in 3h6m59s.", now), "2026-12-14T17:10:48.000Z");
+  assert.equal(resetAt(NOTICE, now), null);
+});
+
+test("antigravity quota: the CLI's error result and AGY_ERROR line confirm an exhausted quota", async () => {
+  const { detectAntigravityQuota } = await lib("antigravity-quota.ts");
+  const { Interruption } = await lib("quota.ts");
+  const now = Date.UTC(2026, 11, 14, 14, 3, 49);
+  const atStart = detectAntigravityQuota(agyFixture("quota-at-start.agent.jsonl"), agyFixture("quota-at-start.stderr.txt"), now);
+  assert.equal(atStart.source, "result_error");
+  assert.match(atStart.notice, /Individual quota reached/);
+  assert.deepEqual(atStart.resets, ["2026-12-14T14:03:54.000Z"]);
+  // The receipt the attempt writes passes the queue's contract.
+  assert.equal(Interruption.safeParse({ execution: crypto.randomUUID(), account: "antigravity", reason: "quota_exhausted",
+    resets: atStart.resets, duration_s: 3, paid_usd: null }).success, true);
+  const mid = detectAntigravityQuota(agyFixture("quota-mid-session.agent.jsonl"), agyFixture("quota-mid-session.stderr.txt"), now);
+  assert.deepEqual(mid.resets, ["2026-12-14T14:04:03.000Z"]);
+  // Either source alone is enough: the result's error field, or agy's own stderr record.
+  assert.ok(detectAntigravityQuota(agyFixture("quota-at-start.agent.jsonl"), "", now));
+  const bare = agyResult({ status: "ERROR", response: "", error: "" });
+  assert.ok(detectAntigravityQuota(bare, agyFixture("quota-at-start.stderr.txt"), now));
+  // Notice without a readable reset: confirmed, but the reset is unknown (manual resume).
+  assert.deepEqual(detectAntigravityQuota(agyResult({ status: "ERROR", error: NOTICE }), "", now).resets, [null]);
+  // A generic 429 / RESOURCE_EXHAUSTED without agy's quota notice is not a quota (a short rate limit).
+  const rateLimit = 'AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Too many requests.","status":"RESOURCE_EXHAUSTED","error_code":429}';
+  assert.equal(detectAntigravityQuota(bare, rateLimit, now), null);
+  assert.equal(detectAntigravityQuota(agyResult({ status: "ERROR", error: "HTTP 429 Too Many Requests" }), "", now), null);
+  assert.equal(detectAntigravityQuota(agyResult({ status: "ERROR", error: "authentication failed or timed out" }), "", now), null);
+  // No final result at all (crash, timeout): nothing to confirm.
+  assert.equal(detectAntigravityQuota("", agyFixture("quota-at-start.stderr.txt"), now), null);
+});
+
+test("antigravity quota: a reply that is only the notice counts, a reply that mentions quotas does not", async () => {
+  const { detectAntigravityQuota, QUOTA_REPLY_MAX_TOOL_STEPS } = await lib("antigravity-quota.ts");
+  const now = Date.UTC(2026, 11, 14, 14, 3, 49);
+  const notice = `\n⚠ ${NOTICE} Resets in 3h6m59s.\n`;
+  const reply = detectAntigravityQuota(agyResult({ status: "SUCCESS", response: notice }), "", now);
+  assert.equal(reply.source, "reply_text");
+  assert.deepEqual(reply.resets, ["2026-12-14T17:10:48.000Z"]);
+  assert.ok(detectAntigravityQuota(agyResult({ status: "SUCCESS", response: `⚠️ Third-party quota reached. Please switch to Gemini models. Resets in 3h22m19s.` }), "", now));
+  assert.ok(detectAntigravityQuota(agyResult({ status: "SUCCESS", response: notice }, QUOTA_REPLY_MAX_TOOL_STEPS), "", now));
+  // The session did real work: the notice alone does not decide.
+  assert.equal(detectAntigravityQuota(agyResult({ status: "SUCCESS", response: notice }, QUOTA_REPLY_MAX_TOOL_STEPS + 1), "", now), null);
+  // Notice appended to a real reply, or quoted inside a longer answer: not the whole reply.
+  for (const response of [
+    `Re-running the failed job now.\n⚠ ${NOTICE} Resets in 3h4m54s.\n`,
+    `agy reports quota as text: "${NOTICE} Resets in 3h." We should parse it.`,
+    `${NOTICE} Resets in 3h.\nThe retry handler should treat this as a 429.`,
+    "Done. Handled HTTP 429 / RESOURCE_EXHAUSTED with exponential backoff.",
+  ]) assert.equal(detectAntigravityQuota(agyResult({ status: "SUCCESS", response }), "", now), null, response);
+  // Real research session (trimmed) whose reply discusses 429 handling and RESOURCE_EXHAUSTED.
+  const research = agyFixture("research-mentions-429.agent.jsonl");
+  assert.match(research, /429/);
+  assert.equal(detectAntigravityQuota(research, "", now), null);
+  assert.equal(detectAntigravityQuota(research, agyFixture("quota-at-start.stderr.txt"), now), null);
+});
+
+test("antigravity quota: a confirmed interruption waits for its own account, never trips the breaker", async () => {
+  const { quotaWait, priorInterruptions, archiveInterruption } = await lib("quota.ts");
+  const { budgetState } = await lib("queue.ts");
+  const { exclusion } = await lib("eligibility.ts");
+  const { finishedAttemptKind } = await command("run.ts");
+  const now = Date.UTC(2026, 11, 14, 14, 3, 49);
+  const iso = (ms) => new Date(now + ms).toISOString();
+  const receipt = (resets) => ({ execution: crypto.randomUUID(), account: "antigravity", reason: "quota_exhausted", resets, duration_s: 3, paid_usd: null });
+  const short = receipt([iso(5000)]);
+  // The attempt is also infra_failure for older readers, yet the supervisor requeues it instead of excluding it.
+  const attempt = { quota: short, failure_kind: "quota", infra_failure: true, provider_error: false };
+  assert.equal(finishedAttemptKind(attempt, { account: "antigravity" }), "quota");
+  assert.equal(exclusion(attempt), "limit subskrypcji (quota)");
+  assert.equal(finishedAttemptKind({ infra_failure: true, failure_kind: "harness" }, { account: "antigravity" }), "excluded");
+  assert.equal(finishedAttemptKind({ infra_failure: false }, { account: "antigravity" }), "evaluate");
+
+  // Archive, then rebuild the job's interruptions from disk (supervisor restart).
+  const root = tempDir("bench-agy-quota-");
+  const dir = join(root, "attempts", "task", "agy-sub", "trial-1");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "attempt.json"), JSON.stringify({ model: "agy-sub", ...attempt }));
+  assert.match(archiveInterruption(dir, short), /trial-1\.quota-/);
+  const agy = { phase: "queued", account: "antigravity", account_limit: 1, interruptions: priorInterruptions(dir) };
+  const agySibling = { phase: "queued", account: "antigravity", account_limit: 1 };
+  const claude = { phase: "queued", account: "claude-code", account_limit: 1 };
+  const api = { phase: "queued", billing: "api", paid_usd: null };
+  const jobs = [agy, agySibling, claude, api];
+  // Short reset: a short wait for this account only; the other account and the API job start now.
+  assert.match(quotaWait(agy, jobs, now), /antigravity: limit do 2026-12-14T14:03:54/);
+  assert.match(quotaWait(agySibling, jobs, now), /antigravity: limit/);
+  assert.equal(quotaWait(claude, jobs, now), null);
+  assert.equal(quotaWait(api, jobs, now), null);
+  assert.equal(quotaWait(agy, jobs, now + 6000), null);
+  // Long reset: the account stays blocked with the reset time in the status reason.
+  agy.interruptions.push(receipt([iso(3 * 86400000)]));
+  assert.match(quotaWait(agySibling, jobs, now + 6000), /limit do 2026-12-17T14:03:49/);
+  assert.equal(quotaWait(claude, jobs, now + 6000), null);
+  // An unknown subscription charge of the interruption does not exhaust the run budget.
+  assert.equal(budgetState(jobs.filter(j => j !== api), 10).over, false);
+  // Cap: the third interruption of the same attempt needs a person.
+  agy.interruptions.push(receipt([iso(1000)]));
+  assert.match(quotaWait(agy, jobs, now + 4 * 86400000), /brak automatycznego wznowienia/);
+  // Unreadable reset: manual for the account, still not the breaker.
+  agySibling.interruptions = [receipt([null])];
+  assert.match(quotaWait(agySibling, jobs, now + 4 * 86400000), /sprawdź limit/);
+  assert.equal(quotaWait(claude, jobs, now + 4 * 86400000), null);
+});
+
+test("antigravity usage: agy usage --json per profile, degrading to unverified", async () => {
+  const { parseAgyUsage, usageGroupFor, antigravityQuotaReports, formatQuotaReport } = await lib("antigravity-quota.ts");
+  const { resolveModel } = await lib("harness.ts");
+  const groups = parseAgyUsage(agyFixture("agy-usage.json"));
+  const gemini = usageGroupFor(groups, "gemini-4-neon");
+  assert.equal(gemini.name, "Gemini Models");
+  assert.deepEqual(gemini.windows.map(w => [w.window, Math.round(w.remaining_fraction * 100), w.reset_time]),
+    [["weekly", 53, "2026-12-21T08:41:47Z"], ["5h", 11, "2026-12-14T19:03:49Z"]]);
+  // agy omits remaining_fraction / reset_time when it has no data.
+  assert.deepEqual(usageGroupFor(groups, "claude-opus").windows[1], { window: "5h", remaining_fraction: null, reset_time: null });
+  for (const bad of ["", "not json", '{"status":"ERROR"}', '{"status":"SUCCESS","command":{"data":{}}}'])
+    assert.equal(parseAgyUsage(bad), null, bad);
+
+  const root = planInstance();
+  mkdirSync(join(root, ".bench-kit/docker"), { recursive: true });
+  writeFileSync(join(root, ".bench-kit/docker/antigravity.pin.json"), JSON.stringify({ version: "1", build: "1", sha512: { arm64: "a", x64: "b" } }));
+  for (const file of ["Dockerfile", "cli-antigravity.Dockerfile"]) writeFileSync(join(root, ".bench-kit/docker", file), "FROM scratch\n");
+  const config = { model_profiles: { sub: { model: "antigravity:gemini-4-neon", auth: "subscription" }, other: { model: "codex:gpt", auth: "subscription" } } };
+  const specs = [resolveModel("sub", config), resolveModel("other", config)];
+  // Fake engine: the image exists and `run … agy usage --json` prints the fixture.
+  const engine = join(root, "fake-engine");
+  writeFileSync(engine, `#!/bin/sh\ncase "$*" in *"agy usage --json"*) cat '${join(AGY, "agy-usage.json")}' ;; esac\nexit 0\n`, { mode: 0o755 });
+  const [report] = antigravityQuotaReports(engine, root, specs);
+  assert.equal(report.profile, "sub");
+  assert.equal(report.unverified, null);
+  assert.equal(formatQuotaReport(report), "sub: Gemini Models — weekly 53% left (resets 2026-12-21T08:41:47Z), 5h 11% left (resets 2026-12-14T19:03:49Z)");
+  // Anything unexpected is informational: unverified, never an exception.
+  assert.match(formatQuotaReport(antigravityQuotaReports("/usr/bin/false", root, specs)[0]), /^sub: quota unverified \(CLI image not built yet\)/);
+  assert.match(formatQuotaReport(antigravityQuotaReports("/usr/bin/true", root, specs)[0]), /quota unverified \(unrecognised agy usage output\)/);
+  assert.match(formatQuotaReport(antigravityQuotaReports(null, root, specs)[0]), /quota unverified \(no container engine\)/);
+  assert.deepEqual(antigravityQuotaReports(engine, root, [specs[1]]), []);
+});
+
+test("bench attempt: agy quota is a quota interruption — no same-limit retry, no exclusion, archived without a supervisor", { skip: process.platform === "win32" }, () => {
+  const root = planInstance();
+  writeFileSync(join(root, "bench.config.yaml"), JSON.stringify({
+    base_repos: [{ name: "demo-app", url: root }], judge: { mode: "api", model: "openrouter/anthropic/claude-opus-5.5" },
+    defaults: { models: ["agy"], trials: 2 }, model_profiles: { agy: { model: "antigravity:gemini-4-neon", auth: "subscription" } },
+    pricing: { agy: { input: 2, output: 10 } },
+  }));
+  mkdirSync(join(root, ".bench-kit/docker"), { recursive: true });
+  writeFileSync(join(root, ".bench-kit/docker/antigravity.pin.json"), JSON.stringify({ version: "1.5.30", build: "1", sha512: { arm64: "a", x64: "b" } }));
+  for (const file of ["Dockerfile", "cli-antigravity.Dockerfile"]) writeFileSync(join(root, ".bench-kit/docker", file), "FROM scratch\n");
+  // Fake engine: every image exists; the attempt container plays agy 1.5.30 refusing on quota (agent exit 3).
+  const engine = join(root, "fake-engine");
+  const runs = join(root, "trial-runs.log");
+  writeFileSync(engine, `#!/bin/sh
+case "$*" in
+  *start-sha*) echo ${"a".repeat(40)}; exit 0 ;;
+  *"inspect --format"*) echo sha256:fake; exit 0 ;;
+  *trial.sh*)
+    out=$(printf '%s\\n' "$@" | sed -n 's|:/bench/out$||p')
+    echo run >> '${runs}'
+    cp '${join(AGY, "quota-at-start.agent.jsonl")}' "$out/agent.log"
+    cp '${join(AGY, "quota-at-start.stderr.txt")}' "$out/agent.stderr.log"
+    : > "$out/patch.diff"
+    echo '{"duration_s":3,"cost_usd":null,"cost_source":null,"tokens":{"input":0,"output":0,"cache_read":0,"reasoning":0},"turn_failed":"ERROR"}' > "$out/metrics.json"
+    echo '{"agent_exit":3,"timed_out":false,"wall_duration_s":3}' > "$out/execution.json"
+    exit 0 ;;
+esac
+exit 0
+`, { mode: 0o755 });
+  const result = benchCli(["attempt", "--root", root, "--engine", engine, "--prepared", "--tasks", "demo-hello-bench", "--models", "agy"]);
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stderr, /LIMIT subskrypcji antigravity/);
+  // One container: no retry on the same limit, and the second trial does not start against it.
+  assert.equal(readFileSync(runs, "utf8").trim().split("\n").length, 1);
+  assert.match(result.stdout, /pomijam: antigravity: limit do/);
+  const cell = join(root, "attempts", "demo-hello-bench", "agy");
+  const names = readdirSync(cell);
+  // Without a supervisor the attempt archives itself: trial-1 is free again for the top-up after the reset.
+  assert.ok(!names.includes("trial-1"), names.join(","));
+  const archive = names.find(n => n.startsWith("trial-1.quota-"));
+  assert.ok(archive, names.join(","));
+  const meta = JSON.parse(readFileSync(join(cell, archive, "attempt.json"), "utf8"));
+  assert.equal(meta.failure_kind, "quota");
+  assert.equal(meta.attempts, 1);
+  assert.equal(meta.infra_failure, true);
+  assert.deepEqual([meta.quota.account, meta.quota.reason, meta.quota.duration_s, meta.quota.paid_usd], ["antigravity", "quota_exhausted", 3, null]);
+  assert.equal(archive, "trial-1.quota-" + meta.quota.execution);
+  assert.ok(Date.parse(meta.quota.resets[0]) > Date.parse(meta.started_at));
+  assert.ok(!existsSync(join(root, "results")));
+  // Under the supervisor (BENCH_EXPECTED_MODEL) the attempt stays in trial-N for run.ts to archive and requeue.
+  const supervised = benchCli(["attempt", "--root", root, "--engine", engine, "--prepared", "--tasks", "demo-hello-bench", "--models", "agy", "--trial-index", "1"],
+    { BENCH_EXPECTED_MODEL: JSON.stringify({ model: "agy", identity: meta.identity }) });
+  assert.equal(supervised.status, 0, supervised.stdout + supervised.stderr);
+  assert.equal(JSON.parse(readFileSync(join(cell, "trial-1", "attempt.json"), "utf8")).quota.account, "antigravity");
 });

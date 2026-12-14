@@ -36,7 +36,9 @@ import { billingFields, paid } from "../lib/billing.ts";
  * (model nieznany harnessowi, odrzucona prośba o uprawnienie, kod ≠ 0 bez
  * żadnego tokenu) i killu sygnałowym (OOM) — artefakty pierwszego
  * podejścia zostają obok. Awaria harnessu także po retry = infra_failure:
- * próba wyłączona z oceny, nie wynik modelu.
+ * próba wyłączona z oceny, nie wynik modelu. Potwierdzony wyczerpany limit
+ * subskrypcji (Antigravity, lib/antigravity-quota.ts) nie ma retry: próba
+ * dostaje `quota` i wraca do kolejki konta po resecie (lib/quota.ts).
  *
  * Sekrety modeli przechodzą do kontenera wyłącznie przez env
  * (*_API_KEY oraz OPENCODE_*), nigdy nie są zapiekane w obraz.
@@ -65,6 +67,7 @@ import { billingFields, paid } from "../lib/billing.ts";
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
+import { randomUUID } from "node:crypto";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { findInstanceRoot, loadConfig, loadTask } from "../lib/instance.ts";
 import { attemptImageTag, baseImageTag, cliImageTag, detectEngine, engineMemoryBytes, ensureAttemptImage, ensureBaseImage, ensureCliImage, imageId, resourceLimitArgs, sh, shAsync, signalFromExit } from "../lib/containers.ts";
@@ -101,6 +104,8 @@ import {
   type ResolvedPrice,
 } from "../lib/pricing.ts";
 import { ATTEMPT_FORMAT_VERSION } from "../schemas/attempt.ts";
+import { antigravityQuota } from "../lib/antigravity-quota.ts";
+import { archiveInterruption, type Interruption } from "../lib/quota.ts";
 import { loadFinalEvent, reclassifyStalledAttempt } from "../lib/reclassify.ts";
 import type { Task } from "../schemas/task.ts";
 
@@ -632,6 +637,13 @@ export async function attemptCommand(args: string[]): Promise<number> {
     let failures = 0;
     let resourceKills = 0;
     let stoppedCount = 0;
+    /**
+     * Konta subskrypcji z potwierdzonym wyczerpanym limitem w tym procesie
+     * (bez supervisora): kolejne próby tego konta nie startują, żeby nie
+     * uderzać w ten sam limit. Pod `bench run` decyduje supervisor (quotaWait).
+     */
+    const quotaBlocked = new Map<Interruption["account"], string>();
+    let quotaSkipped = 0;
     /** Katalogi prób zachowanych w tym biegu (attempt.json zapisany) — do "następny krok". */
     const produced: string[] = [];
 
@@ -685,6 +697,12 @@ export async function attemptCommand(args: string[]): Promise<number> {
       const content = trialConfigs.get(model);
       const trialEnv = content ? { ...process.env, OPENCODE_CONFIG_CONTENT: content } : undefined;
       const label = `${name} × ${model} × próba ${trial}`;
+      const blockedBy = harness.identity.auth === "subscription" ? quotaBlocked.get(harness.harness as Interruption["account"]) : undefined;
+      if (blockedBy) {
+        quotaSkipped++;
+        console.log(`trial:  ${label} — pomijam: ${blockedBy}`);
+        return;
+      }
       // Zachowane próby są nienaruszalne: re-run (--force / --trial-index)
       // odkłada starą próbę obok zamiast ją kasować.
       if (existsSync(join(trialDir, "attempt.json"))) {
@@ -738,6 +756,7 @@ export async function attemptCommand(args: string[]): Promise<number> {
       let resourceKill = false;
       let idleSeconds: number | null = null;
       let stopped: StopRequest | null = null;
+      let quota: Interruption | null = null;
       let attempts = 0;
       const runningPath = join(trialDir, "running.json");
       for (;;) {
@@ -832,6 +851,30 @@ export async function attemptCommand(args: string[]): Promise<number> {
           console.error(
             `trial:  ${label} — ZATRZYMANA (${stopped.reason}, zlecił: ${stopped.by}); artefakty częściowe zachowane, próba wyłączona z oceny`,
           );
+          break;
+        }
+        // Potwierdzony wyczerpany limit subskrypcji Antigravity (zdarzenie
+        // końcowe CLI i AGY_ERROR na stderr, poza workspace'em agenta):
+        // przerwanie `quota`, nie awaria harnessu — bez retry na ten sam
+        // limit i bez bezpiecznika; supervisor archiwizuje próbę
+        // (trial-N.quota-<uuid>) i wznawia ją po resecie (lib/quota.ts).
+        const exhausted = !infraFailure && harness.harness === "antigravity" && harness.identity.auth === "subscription"
+          ? antigravityQuota(trialDir) : null;
+        if (exhausted) {
+          infraFailure = false;
+          providerError = false;
+          harnessFailure = null;
+          stalledFor = null;
+          quota = {
+            execution: randomUUID(),
+            account: "antigravity",
+            reason: "quota_exhausted",
+            resets: exhausted.resets,
+            duration_s: Math.max(0, execution?.wall_duration_s ?? 0),
+            paid_usd: null,
+          };
+          const reset = exhausted.resets[0] ? `reset ${exhausted.resets[0]}` : "reset nieznany — wznowienie ręczne";
+          console.error(`trial:  ${label} — LIMIT subskrypcji antigravity (${exhausted.source === "reply_text" ? "komunikat w odpowiedzi" : "błąd CLI"}: "${exhausted.notice}"); ${reset}; bez retry i bez oceny`);
           break;
         }
         // A rejected login will not fix itself: no retry (for agy it would be a second full timeout).
@@ -972,14 +1015,16 @@ export async function attemptCommand(args: string[]): Promise<number> {
             task_hash: taskHashes.get(name),
             environment_id: environmentId,
             idle_s: idleSeconds,
-            failure_kind: stopped ? "stopped" : resourceKill ? "signal" : providerError ? "provider" :
+            ...(quota ? { quota } : {}),
+            failure_kind: quota ? "quota" : stopped ? "stopped" : resourceKill ? "signal" : providerError ? "provider" :
               harnessFailure ? "harness" : infraFailure ? "container" : execution?.timed_out ? "timeout" : undefined,
             kit_version: kitVersion,
             started_at: startedAt,
             finished_at: new Date().toISOString(),
             timeout_s: task.timeout_s,
             memory_limit_mb: memoryMb,
-            infra_failure: infraFailure || providerError || resourceKill || stopped !== null,
+            // Przerwanie quota też jest poza oceną — czytelnicy bez wiedzy o quota widzą infra_failure.
+            infra_failure: infraFailure || providerError || resourceKill || stopped !== null || quota !== null,
             provider_error: providerError,
             resource_kill: resourceKill,
             stopped,
@@ -994,7 +1039,16 @@ export async function attemptCommand(args: string[]): Promise<number> {
       // attempt.json zapisany = próba zachowana; marker w toku i pliki pulsu schodzą.
       rmSync(join(trialDir, "running.json"), { force: true });
       clearTransient(trialDir, ["heartbeat.json", "heartbeat.json.tmp", "progress.json", "progress.json.tmp", "stop.json"]);
-      produced.push(trialDir);
+      if (quota) {
+        const wait = `${quota.account}: ${quota.resets[0] ? `limit do ${quota.resets[0]}` : "limit bez znanego resetu — sprawdź limit i sesję"}`;
+        // Bez supervisora (BENCH_EXPECTED_MODEL) archiwizuje sam bench attempt:
+        // numer próby wraca do planu, top-up po resecie ją dogoni.
+        if (!process.env.BENCH_EXPECTED_MODEL) {
+          const archive = archiveInterruption(trialDir, quota);
+          quotaBlocked.set(quota.account, wait);
+          console.error(`trial:  ${label} — przerwanie quota zachowane w ${basename(archive)}/ (poza oceną); po resecie: bench attempt (top-up dogoni tę próbę)`);
+        }
+      } else produced.push(trialDir);
 
       // Budżet biegu: nie zlecaj kolejnych prób, gdy suma przekroczy limit
       // (pool sprawdza flagę przed startem każdej próby; próby już
@@ -1056,6 +1110,9 @@ export async function attemptCommand(args: string[]): Promise<number> {
       (resourceKills
         ? ` (${resourceKills} prób ZABITYCH sygnałem — nieinterpretowalne, wyłączone z oceny; diagnostyka w signal.json, próby do powtórzenia po naprawie zasobów)`
         : "") + (stoppedCount ? ` (${stoppedCount} prób ZATRZYMANYCH na żądanie — wyłączone z oceny; powód w attempt.json → stopped)` : "");
+    const quotaNote = quotaSkipped || quotaBlocked.size
+      ? ` (limit subskrypcji: ${[...quotaBlocked.values()].join("; ")}${quotaSkipped ? `; ${quotaSkipped} prób(y) pominięte` : ""})`
+      : "";
     const status = diskFull
       ? `PRZERWANE (pełny dysk) — ${skippedByDisk} prób(y) niezlecone`
       : overBudget
@@ -1064,10 +1121,10 @@ export async function attemptCommand(args: string[]): Promise<number> {
         : "gotowe (budżet przekroczony po ostatniej próbie — nic nie pominięto)"
       : "gotowe";
     console.log(
-      `\nbench attempt: ${status} → ${outDir}${failures ? ` (${failures} prób z awarią infrastruktury)` : ""}${killNote}${budgetNote}` +
+      `\nbench attempt: ${status} → ${outDir}${failures ? ` (${failures} prób z awarią infrastruktury)` : ""}${killNote}${quotaNote}${budgetNote}` +
         `\n${nextStepLine(root, produced, opts.smoke, config.judge.mode)}`,
     );
-    return failures > 0 || resourceKills > 0 || skippedByBudget > 0 || skippedByDisk > 0 ? 1 : 0;
+    return failures > 0 || resourceKills > 0 || skippedByBudget > 0 || skippedByDisk > 0 || quotaBlocked.size > 0 ? 1 : 0;
   } catch (err) {
     console.error(`error: ${err instanceof Error ? err.message : String(err)}`);
     return 1;

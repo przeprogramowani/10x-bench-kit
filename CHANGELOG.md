@@ -6,6 +6,40 @@ porównywalności wyników — dashboard nie miesza wyników sprzed i po takim
 release. Zmiany łamiące schemat `task.yaml` lub `bench.config.yaml` zawsze
 są `[scoring-breaking]` i wymagają noty migracyjnej.
 
+## 0.46.2 — 2026-12-14
+
+**Wyczerpany limit subskrypcji Antigravity to przerwanie quota, nie awaria
+harnessu.** Neutralny — bramka zaliczenia, wersja scoringu i stemple ery
+bez zmian; zachowane próby i wyniki pozostają świeże.
+
+- **Adapter quota dla Antigravity** (`lib/antigravity-quota.ts`). agy
+  1.5.30 kończy sesję zdarzeniem `result` ze statusem `ERROR`
+  („Individual quota reached. … Resets in 5s.") i linią `AGY_ERROR`
+  z `RESOURCE_EXHAUSTED` na stderr. Dotąd runner brał to za awarię
+  harnessu: od razu powtarzał próbę na ten sam limit, a potem bezpiecznik
+  wstrzymywał cały bieg, także próby innych kont. Teraz to potwierdzone
+  przerwanie `quota` (wyłącznie z wyjścia CLI w katalogu próby, nie
+  z workspace'u): bez retry, `failure_kind: "quota"`, reset z
+  `Resets in …` (`5s`, `3h6m59s`, `2d3h`; nieczytelny = wznowienie
+  ręczne). Supervisor archiwizuje próbę do `trial-N.quota-<UUID>/`, nie
+  wyzwala bezpiecznika i wznawia ją po resecie tylko dla tego konta;
+  status pokazuje czas resetu, limit 3 przerwań na próbę zostaje.
+  Samodzielny `bench attempt` archiwizuje sam i nie startuje kolejnych
+  prób tego konta.
+- **Komunikat quota jako odpowiedź.** Nowsze agy wysyłają go czasem jako
+  zwykłą odpowiedź udanej tury. Liczy się tylko odpowiedź, która CAŁA
+  jest tym komunikatem, w sesji z najwyżej 2 krokami narzędzi; raport,
+  który wspomina 429 czy limity, pozostaje wynikiem modelu.
+- **Pozostały limit przed startem.** Punkt kontrolny `bench run` (pole
+  `quota` w `--json`) i `bench doctor` pokazują dla profili Antigravity
+  pozostały limit 5-godzinny i tygodniowy z `agy usage --json` (bez
+  rozmowy, bez zużycia limitu). Informacyjnie — nigdy nie blokuje;
+  nieczytelny wynik to „quota unverified".
+- Budżet biegu nie traktuje nieznanej dopłaty przerwania quota jako
+  nieznanego wydatku (przerwania dotyczą wyłącznie kont subskrypcji,
+  tak jak zakończone próby subskrypcyjne).
+- Schemat `attempt.json` przyjmuje `failure_kind: "quota"`.
+
 ## 0.46.1 — 2026-12-14
 
 **Harness, który nie schodzi po wyniku sesji, to zwykłe zakończenie.**

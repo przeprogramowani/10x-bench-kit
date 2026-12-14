@@ -86,7 +86,11 @@ fixes them in one round.
 Show **NOT READY** with the reported blockers, or **READY** with the
 tasks, missing attempt count, model IDs, CLIs, auth and judge. Existing
 attempts are preserved. For subscriptions say that the run will consume
-quota and provider overage settings apply. Use dedicated container logins
+quota and provider overage settings apply. For Antigravity profiles the
+checkpoint (and `bench doctor`) also shows the remaining 5-hour and weekly
+quota from `agy usage` (`quota` in `--json`): pass it on, flag a nearly
+empty window, but it never blocks; "quota unverified" only means it could
+not be read. Use dedicated container logins
 (`bench login codex`, `bench login claude-code` or `bench login antigravity`).
 Only use trusted tasks because the container can read its login.
 Never copy host sessions, switch to a key or silently drop a profile.
@@ -126,6 +130,20 @@ your own turn open.
 - **Failed attempt:** its reason is in the status row, the full log
   in `attempts/.runs/<id>/jobs/`. An infra failure isn't retried
   automatically. Look at it first (rule 3).
+- **Subscription quota (`<account>: limit do <time>` on queued
+  attempts):** a confirmed exhausted subscription quota (today:
+  Antigravity, from agy's own error result or `AGY_ERROR` line) is not
+  a failure. The attempt is archived as `trial-N.quota-<UUID>/` (outside
+  evaluation), is not retried on the same limit, does not trip the
+  breaker, and is requeued for that account after the reset. Other
+  accounts and API attempts keep running. A short reset is a short wait;
+  a reset hours or days away holds only that account, and the status row
+  shows the time. Tell the user when that account resumes. The run stays
+  open until then: offer `bench run cancel` if they'd rather top up later.
+  `sprawdź limit i sesję` (unknown reset, or a third interruption of the
+  same attempt) needs the user: check the account, then cancel and top up
+  after the reset. A bare 429 without agy's quota notice is still a
+  provider error.
 - **Breaker (`BEZPIECZNIK` in status, run `paused`):** the first
   failure that isn't the model's (infra failure, a kill by signal or
   OOM, a provider error that survived the retry such as a key limit or

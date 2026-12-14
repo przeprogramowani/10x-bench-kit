@@ -57,5 +57,7 @@ OAuth header selection alone cannot establish subscription entitlement or
 exclude overages. The Codex probe exercises API auth only. Subscription attempts and judges have a separate offline test.
 Run `bash .github/tests/harness/subscriptions.sh <base-image>` (the CLI-free
 `bench-base:<hash>`; the CLIs are mocks) to check all three CLIs with
-synthetic logins and responses. Real logins and remaining
-quota require provider access.
+synthetic logins and responses, plus a mock agy that ends on an exhausted
+quota (an ERROR result with `AGY_ERROR` on stderr, and the notice as the
+whole reply), which the runner must read as a quota interruption. Real
+logins and remaining quota require provider access.

@@ -32,6 +32,29 @@ kontem, oknami resetu, czasem i wydatkiem. Archiwum
 `trial-N.quota-<UUID>` zachowuje częściową pracę poza oceną i historią
 ukończonych prób. Sam HTTP 429 nie potwierdza wyczerpania subskrypcji.
 
+Pierwszym adapterem jest Antigravity (`lib/antigravity-quota.ts`).
+Potwierdzenie pochodzi wyłącznie z wyjścia samego CLI w katalogu próby,
+nigdy z `/workspace`: końcowe zdarzenie `result` ze statusem `ERROR`
+i komunikatem agy („Individual quota reached. … Resets in 5s.") w polu
+`error` albo linia `AGY_ERROR:` na stderr ze `status: RESOURCE_EXHAUSTED`
+i tym samym komunikatem. Nowsze agy potrafią wysłać komunikat jako
+zwykłą odpowiedź udanej tury; liczy się to tylko wtedy, gdy CAŁA
+odpowiedź jest tym komunikatem (jedna linia, opcjonalnie z `⚠`),
+a sesja ma najwyżej 2 kroki narzędzi. Odpowiedź, która jedynie wspomina
+429, limity czy `RESOURCE_EXHAUSTED`, nie pasuje. Goły 429 bez
+komunikatu agy zostaje błędem dostawcy.
+
+`Resets in <n>s|m|h|d` (także złożone, np. `3h6m59s`) daje bezwzględny
+czas resetu liczony od końca sesji; nieczytelny reset to `null`, czyli
+wznowienie ręczne. Taka próba ma `quota`, `failure_kind: "quota"`
+i `infra_failure: true` (czytelnicy sprzed quota też ją pomijają), bez
+retry na ten sam limit. Pod `bench run` supervisor archiwizuje ją do
+`trial-N.quota-<UUID>/`, nie wyzwala bezpiecznika i wstawia próbę z powrotem
+do kolejki tego konta po resecie; inne konta i próby API biegną dalej.
+Trzecie przerwanie tej samej próby albo nieznany reset wymaga człowieka.
+Samodzielny `bench attempt` archiwizuje próbę sam i nie startuje
+kolejnych prób tego konta w tym procesie; top-up po resecie ją dogoni.
+
 ## Układ katalogu
 
 ```
@@ -61,7 +84,9 @@ attempts/<zadanie>/<model-sanitized>/trial-<n>/
 Obok `trial-<n>/` mogą leżeć katalogi odłożone, pomijane przez ocenę
 i agregację: `trial-<n>.superseded-<stempel>/` (re-run z `--force`)
 i `trial-<n>.aborted-<stempel>/` (artefakty częściowe próby, której
-proces `bench attempt` zginął bez sprzątania — patrz „Próba w toku").
+proces `bench attempt` zginął bez sprzątania — patrz „Próba w toku")
+oraz `trial-<n>.quota-<UUID>/` (próba przerwana wyczerpanym limitem
+subskrypcji — patrz „Profile i rozliczenia").
 
 `<model-sanitized>` = identyfikator modelu z `[^A-Za-z0-9._-]` → `-`
 (np. `openrouter/anthropic/claude-sonnet-5` →
@@ -183,7 +208,7 @@ i nie jest częścią kontraktu próby.
 - Opcjonalne pola formatu 1 w `attempt.json` obejmują identyfikator
   obrazu środowiska `environment_id`, czas bez zmiany aktywności
   przy ostatnim odczycie pulsu `idle_s` (null przy braku danych)
-  i `failure_kind` (`signal`, `provider`, `harness`, `container`,
+  i `failure_kind` (`quota`, `signal`, `provider`, `harness`, `container`,
   `stopped`, `timeout`). Timeout pozostaje oceniany. Dane o środowisku
   pomagają wykryć różnice między próbami i nie zmieniają stempla ery.
 - **Atrybucja awarii**: `infra_failure`/`resource_kill`/`provider_error`

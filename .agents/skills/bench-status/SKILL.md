@@ -99,6 +99,9 @@ For native subscription CLIs use `bench login <cli>` in the instance.
 Only use trusted tasks. The container can read its dedicated login.
 Never copy host sessions or silently replace a subscription with an API
 key. Volume presence cannot verify login validity or remaining quota.
+For Antigravity, doctor reads the remaining 5-hour and weekly quota with
+`agy usage` (no conversation, no quota used); it is informational, and
+"quota unverified" only means it could not be read.
 `bench run` shows readiness and requires confirmation before dispatch.
 
 
