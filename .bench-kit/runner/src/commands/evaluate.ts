@@ -58,7 +58,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { resolveAttemptPath } from "../lib/attempt-path.ts";
 import { findInstanceRoot, loadConfig, loadTask } from "../lib/instance.ts";
 import { hashTaskDir, rubricVersionStamp } from "../lib/era.ts";
-import { judgeTrial, parseRubric, parseVerdict, type JudgeVerdict } from "../lib/judge.ts";
+import { judgeTrial, parseRubric, parseVerdict, type ChecklistItem, type JudgeVerdict } from "../lib/judge.ts";
 import { buildEvalPlan } from "../lib/reference.ts";
 import { underlyingModel } from "../lib/harness.ts";
 import { depsCacheArgs, detectEngine, ensureBaseImage, containerFailureMessage, resourceLimitArgs, sh, guardExecutionError } from "../lib/containers.ts";
@@ -244,7 +244,7 @@ function checkedScores(path: string, refs: string[]) {
  * pojedynczy obiekt (jedna rubryka zadania) albo mapa
  * { "<nazwa-rubryki>": <werdykt> } przy wielu rubrykach.
  */
-function verdictFromFile(raw: string, ref: string, judgeRefs: string[], weights: Record<string, number> | null): JudgeVerdict {
+function verdictFromFile(raw: string, ref: string, judgeRefs: string[], weights: Record<string, number> | null, checklist: ChecklistItem[] | null = null): JudgeVerdict {
   let source = raw;
   if (judgeRefs.length > 1) {
     const name = ref.split("/")[1] as string;
@@ -255,7 +255,7 @@ function verdictFromFile(raw: string, ref: string, judgeRefs: string[], weights:
     }
     source = JSON.stringify(entry);
   }
-  const verdict = parseVerdict(source, weights);
+  const verdict = parseVerdict(source, weights, checklist);
   return { ...verdict, finish_reason: null, usage: null };
 }
 
@@ -522,9 +522,9 @@ export async function evaluateCommand(args: string[]): Promise<number> {
           for (const ref of judgeRefs) {
             const rubricText = readFileSync(join(root, "evaluation-pool", "judge", `${ref.split("/")[1]}.md`), "utf8");
             if (verdictRaw !== null) {
-              const { weights, problem } = parseRubric(rubricText);
+              const { weights, problem, checklist } = parseRubric(rubricText);
               if (problem) throw new Error(`rubryka ${ref}: ${problem}`);
-              const verdict = verdictFromFile(verdictRaw, ref, judgeRefs, weights);
+              const verdict = verdictFromFile(verdictRaw, ref, judgeRefs, weights, checklist);
               if (verdict.invalid_reason) {
                 throw new Error(`werdykt z pliku dla ${ref} niepoprawny: ${verdict.invalid_reason} — popraw plik werdyktu (kontrakt formatu w rubryce)`);
               }

@@ -30,7 +30,11 @@
 import { readFileSync, readdirSync, existsSync, writeFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { bootstrapMean, classView, pairedComparisons, pairedScores, parseBacklogMeta, passHatK, QUALITY_CRITERIA, resolvableGap, tasksNeeded } from "./analytics.mjs";
+import {
+  bootstrapMean, checklistSummary, classifyEnvironment, classView, closestFlip, DEFAULT_FACETS, excludedKind, failureCategory,
+  guardReason, pairedComparisons, pairedScores, parseBacklogMeta, passHatK, plural, QUALITY_CRITERIA, resolvableGap, rubricDeclarations,
+  tasksNeeded, verdictNarrative,
+} from "./analytics.mjs";
 
 const argv = process.argv.slice(2);
 const arg = (name, fallback = null) => {
@@ -49,6 +53,11 @@ const headEyebrow = arg("--eyebrow");
 // sędzią. 0.1 to rozrzut zmierzony na re-ocenach; instancja, która zmierzy
 // własny (bench evaluate tej samej próby dwa razy), podaje go tu.
 const judgeNoiseArg = arg("--judge-noise");
+// Pytanie, które rozstrzyga ta analiza — nadpisuje pole Decision z backlogu.
+const questionArg = arg("--question");
+// Operator potwierdził, że różne obrazy prób sprzed 0.47.0 (bez zapisu
+// toolchainu) to ten sam toolchain — np. sama przebudowa kitu.
+const environmentVerified = argv.includes("--environment-verified");
 const JUDGE_NOISE = judgeNoiseArg === null ? 0.1 : Number(judgeNoiseArg);
 
 const dirs = (p) =>
@@ -142,6 +151,16 @@ const backlogMeta = existsSync(backlogPath) ? parseBacklogMeta(readFileSync(back
  * diffu modelu. Bez klonu lub SHA: null z powodem, nigdy zgadywanie.
  */
 function referenceDiff(task) {
+  // Rodzaj referencji z backlogu (pole "Reference kind"); brak = code.
+  // Metryki kodu (rozmiar wobec referencji, linie testów, pliki poza
+  // referencją) mają sens tylko przy referencyjnej ZMIANIE KODU.
+  const kind = backlogMeta.get(task)?.reference_kind ?? "code";
+  if (kind !== "code") {
+    return { sha: backlogMeta.get(task)?.reference ?? null, kind, code_metrics: false, reason: `rodzaj referencji "${kind}" — metryki kodu nie dotyczą tego zadania` };
+  }
+  return { kind, code_metrics: true, ...referenceCodeDiff(task) };
+}
+function referenceCodeDiff(task) {
   const yaml = readIf(join(root, "tasks", task, "task.yaml")) ?? "";
   const repo = yaml.match(/^repo:\s*["']?([^"'\s#]+)/m)?.[1] ?? null;
   const report = (readIf(join(root, "reports", `${task}-build.md`)) ?? "").replace(/\s+/g, " ");
@@ -184,6 +203,14 @@ function gateSpec(ref, task, weights) {
   const commands = [...checkYaml.matchAll(/^\s*-\s*name:\s*["']?([^"'\n#]+?)["']?\s*$/gm)].map((m) => m[1]);
   // Guard z wagą 0 liczy się do sumy jakości, ale nie blokuje zaliczenia.
   const gate = weights[type] > 0;
+  // Guard opisuje się sam: blok komentarza na początku check.yaml (pierwsze
+  // zdanie) wygrywa z domyślnym opisem rodzaju — zadanie nie-kodowe nie
+  // dostaje opisu "testy z PR-a", jeśli jego guard mówi, co naprawdę sprawdza.
+  const header = (checkYaml.match(/^(?:[ \t]*#.*\r?\n)+/)?.[0] ?? "").replace(/^[ \t]*#[ \t]?/gm, "").replace(/\s+/g, " ").trim();
+  const declared = header ? (header.match(/^.*?[.!?](?=\s|$)/)?.[0] ?? header) : null;
+  if (declared && type === "tests" && name === `${task}-pr`) {
+    return { ref, gate, label: "ukryty guard zadania", what: declared, declared: true };
+  }
   if (type === "tests" && name === `${task}-pr`) {
     return {
       ref, gate, label: "testy z PR-a",
@@ -218,7 +245,17 @@ function rubricSpec(ref) {
     const question = first.charAt(0).toUpperCase() + first.slice(1);
     return { name, weight: Number(w), question, full };
   });
-  return { ref, version, criteria };
+  // Deklaracje rubryki: fasety jakości i lista kontrolna. Bez `facets`
+  // fasetami jest domyślny zestaw kodowy — o ile rubryka ma te kryteria.
+  const declared = rubricDeclarations(front);
+  const names = new Set(criteria.map((c) => c.name));
+  const facets = declared.facets ? declared.facets.filter((f) => names.has(f)) : DEFAULT_FACETS.filter((f) => names.has(f));
+  return {
+    ref, version, criteria,
+    facets,
+    facets_source: declared.facets ? "rubric" : "default",
+    checklist: declared.checklist,
+  };
 }
 
 function evaluationSpec(task) {
@@ -255,14 +292,20 @@ function breakdownOf(trials, evaluation) {
   return { gates, criteria };
 }
 
+/** Fasety zadania: zadeklarowane w rubryce albo domyślny zestaw (pełny — wartości null, gdy rubryka kryterium nie ma). */
+const facetsOf = (evaluation) => (evaluation?.judge?.facets_source === "rubric" ? evaluation.judge.facets : DEFAULT_FACETS);
+
 const bootstrapOrNull = (xs) => (xs.length ? bootstrapMean(xs, { seed: 17 }) : null);
 
-/** Jakość zaliczonych prób modelu na zadaniu: mediany oceny sędziego, bloku jakości i rozmiaru. */
-function qualityOf(passed) {
+/**
+ * Jakość zaliczonych prób modelu na zadaniu: mediany oceny sędziego, faset
+ * jakości zadania (zadeklarowanych w rubryce albo domyślnych) i rozmiaru.
+ */
+function qualityOf(passed, facets) {
   if (!passed.length) return null;
   const med = (f) => median(passed.map(f).filter((v) => typeof v === "number"));
   const criteria = {};
-  for (const c of QUALITY_CRITERIA) criteria[c] = med((t) => t.breakdown.criteria[c]);
+  for (const c of facets) criteria[c] = med((t) => t.breakdown.criteria[c]);
   return {
     trials: passed.length,
     judge: med((t) => t.scores.judge),
@@ -274,13 +317,30 @@ function qualityOf(passed) {
   };
 }
 
+/** Lista kontrolna werdyktu: znormalizowana przez runner albo surowa z parsed. */
+function verdictChecklist(v) {
+  const src = v?.checklist ?? v?.parsed?.checklist;
+  if (!src || typeof src !== "object") return null;
+  const out = {};
+  for (const [id, e] of Object.entries(src)) {
+    const st = typeof e === "string" ? e : e?.status;
+    out[id] = { status: ["hit", "partial", "miss"].includes(String(st).toLowerCase()) ? String(st).toLowerCase() : null };
+  }
+  return out;
+}
+
 /** Wynik każdej asercji w próbie: guardy z checks.json, kryteria sędziego z judge.json. */
 function trialBreakdown(resultDir, attemptDir, result) {
   const gates = {};
+  const gateReasons = {};
+  let checklist = null;
   const checks = readIf(join(attemptDir, "checks.json"));
   if (checks) {
     try {
-      for (const [ref, c] of Object.entries(JSON.parse(checks))) gates[ref] = c?.score ?? 0;
+      for (const [ref, c] of Object.entries(JSON.parse(checks))) {
+        gates[ref] = c?.score ?? 0;
+        if ((c?.score ?? 0) < 1) gateReasons[ref] = guardReason(c);
+      }
     } catch {
       // nieczytelny checks.json — kolumna bramki zostaje pusta, nie zerowa
     }
@@ -291,6 +351,8 @@ function trialBreakdown(resultDir, attemptDir, result) {
   if (judge) {
     try {
       for (const v of JSON.parse(judge)) {
+        const list = verdictChecklist(v);
+        if (list) checklist = { ...(checklist ?? {}), ...list };
         for (const [name, c] of Object.entries(v?.parsed?.criteria ?? {})) {
           if (typeof c?.score === "number") criteria[name] = c.score;
           if (typeof c?.justification === "string") why[name] = c.justification;
@@ -300,7 +362,7 @@ function trialBreakdown(resultDir, attemptDir, result) {
       // jw.
     }
   }
-  return { gates, criteria, why, scores: result.scores ?? {} };
+  return { gates, criteria, why, scores: result.scores ?? {}, gate_reasons: gateReasons, checklist };
 }
 
 /** Klucz ery jak w runnerze (lib/era.ts → eraKey) — ta sama krotka, ta sama kolejność. */
@@ -360,7 +422,8 @@ function attemptMeta(dir) {
 const excludedTrial = a => Boolean(a?.infra_failure || a?.provider_error || a?.resource_kill || a?.stopped || a?.quota);
 
 const excludedCosts = [];
-function excludedAttempts(cellDir) {
+const excludedList = [];
+function excludedAttempts(cellDir, task = null, modelDir = null) {
   let excluded = 0;
   for (const trialDir of dirs(cellDir)) {
     if (!/^trial-\d+$/.test(trialDir)) continue;
@@ -368,6 +431,7 @@ function excludedAttempts(cellDir) {
     const meta = attemptMeta(dir);
     if (!excludedTrial(meta)) continue;
     excluded++;
+    if (task) excludedList.push({ task, model_dir: modelDir, model: meta?.model ?? modelDir, trial: Number(trialDir.slice(6)), ...excludedKind(meta) });
     let metrics;
     try {
       metrics = JSON.parse(readIf(join(dir, "metrics.json")) ?? readIf(join(dir, "result.json")));
@@ -421,6 +485,13 @@ const tasks = [];
 const eras = new Set();
 
 const warnings = [];
+// Pozycje zdrowia z wagą: gating (material/unverified/review) blokuje werdykt,
+// info to notka. `warnings` (stringi) zostaje listą pozycji blokujących.
+const healthItems = [];
+const warn = (kind, text, severity = "review", task = null) => healthItems.push({ severity, kind, task, text });
+// Waga pozycji: zmiana toolchainu > niepotwierdzone środowisko > reszta > notka.
+const IMPACT = { material: 0, unverified: 1, review: 2, info: 3 };
+const failureList = [];
 const timeouts = new Map();
 for (const task of new Set([...dirs(resultsRoot), ...dirs(attemptsRoot).filter(t => !t.startsWith("."))])) {
   if (onlyTask && task !== onlyTask) continue;
@@ -465,6 +536,8 @@ for (const task of new Set([...dirs(resultsRoot), ...dirs(attemptsRoot).filter(t
         failure_kind: x.meta?.failure_kind ?? null,
         wall_duration_s: x.meta?.execution?.wall_duration_s ?? null,
         environment_id: x.meta?.environment_id ?? null,
+        toolchain: x.meta?.toolchain ?? null,
+        kit_version: x.meta?.kit_version ?? null,
         total: r.total,
         // Bramka z runnera (guardy zielone + judge ≥ próg); wyniki sprzed
         // bramki — legacy próg sumy.
@@ -486,6 +559,11 @@ for (const task of new Set([...dirs(resultsRoot), ...dirs(attemptsRoot).filter(t
           const patch = readIf(join(attemptsRoot, task, modelDir, trialDir, "patch.diff"));
           if (patch === null) return null;
           const st = diffStats(patchFiles(patch));
+          // Bez referencyjnej zmiany kodu linie testów i porównanie z referencją
+          // nic nie znaczą — null (ukryte), nie zero.
+          if (!reference.code_metrics) {
+            return { prod_lines: st.prod_lines, test_lines: null, prod_files: st.prod_files.length, outside_reference_files: null, size_vs_reference: null };
+          }
           return {
             prod_lines: st.prod_lines,
             test_lines: st.test_lines,
@@ -497,7 +575,7 @@ for (const task of new Set([...dirs(resultsRoot), ...dirs(attemptsRoot).filter(t
         })(),
       });
     }
-    const excluded = excludedAttempts(join(attemptsRoot, task, modelDir));
+    const excluded = excludedAttempts(join(attemptsRoot, task, modelDir), task, modelDir);
     if (!trials.length) {
       // Model bez bieżących wyników nie znika: jest NIEZMIERZONY, z powodem.
       models.push({
@@ -564,14 +642,14 @@ for (const task of new Set([...dirs(resultsRoot), ...dirs(attemptsRoot).filter(t
       breakdown: breakdownOf(trials, evaluation),
       // JAKOŚĆ ZALICZONYCH: jak zbudowana jest praca, która przeszła bramkę.
       // Niezaliczone liczy już pass rate — tu by go tylko dublowały.
-      quality: qualityOf(trials.filter((t) => t.passed)),
+      quality: qualityOf(trials.filter((t) => t.passed), facetsOf(evaluation)),
       trials_detail: trials,
     });
   }
   // Modele, które mają tylko próby wykluczone (awarie) — bez żadnego wyniku.
   for (const modelDir of dirs(join(attemptsRoot, task))) {
     if (models.some((m) => m.model_dir === modelDir)) continue;
-    const excluded = excludedAttempts(join(attemptsRoot, task, modelDir));
+    const excluded = excludedAttempts(join(attemptsRoot, task, modelDir), task, modelDir);
     if (excluded > 0) {
       models.push({ model_id: modelDir, model_dir: modelDir, status: "unmeasured", trials: 0, passes: 0, other_era_trials: 0, stale_reasons: [], excluded });
     }
@@ -617,13 +695,59 @@ for (const task of new Set([...dirs(resultsRoot), ...dirs(attemptsRoot).filter(t
   // Ostrzeżenia, które muszą jechać razem z liczbą, bo inaczej nagłówek kłamie.
   const caveats = [];
   const details = measured.flatMap(m => m.trials_detail);
-  const environments = new Set(details.map(d => d.environment_id).filter(Boolean));
-  if (environments.size > 1) warnings.push(task + ": różne obrazy środowiska");
+  // Środowisko: różny digest obrazu to nie zawsze różny toolchain. Istotna
+  // zmiana (wersje runtime'u / environment/) blokuje werdykt; ta sama
+  // deklaracja toolchainu w przebudowanym obrazie to notka.
+  const env = classifyEnvironment(details, { verified: environmentVerified });
+  if (env?.severity === "material") {
+    warn("environment", `${task}: zmiana toolchainu między próbami (${env.changed.join(", ") || `${env.toolchains} toolchainy`}) — porównanie modeli może mierzyć środowisko`, "material", task);
+  } else if (env?.severity === "unverified") {
+    warn("environment",
+      `${task}: ${env.images} obrazy środowiska${env.kits.length > 1 ? ` (kit ${env.kits.join(" → ")})` : ""} bez zapisanego toolchainu (próby sprzed 0.47.0) — ` +
+      "nie wiadomo, czy to przebudowa kitu, czy zmiana toolchainu; po sprawdzeniu environment/ i kitu: --environment-verified",
+      "unverified", task);
+  } else if (env?.severity === "cosmetic") {
+    warn("environment",
+      `${task}: ${env.images} obrazy, ten sam toolchain${env.kits.length > 1 ? ` (kit ${env.kits.join(" → ")})` : ""}${env.operator_verified ? " — potwierdzone przez operatora (--environment-verified)" : ""} — przebudowa obrazu bez wpływu na porównanie`,
+      "info", task);
+  }
   const failedGuard = d => d.breakdown.gates["tests/" + task + "-pr"] < 1;
   if (measured.filter(m => m.trials_detail.some(failedGuard)).length >= 2 && details.filter(failedGuard).length > details.length / 2)
-    warnings.push(task + ": większość prób oblała guard PR na wielu modelach, sprawdź przypadki testowe");
+    warn("guard", task + ": większość prób oblała guard PR na wielu modelach, sprawdź przypadki testowe", "review", task);
+
+  // Taksonomia porażek: z bramki tej próby, nie z rodzaju zadania.
+  for (const m of measured) {
+    for (const d of m.trials_detail.filter((x) => !x.passed)) {
+      const red = (evaluation?.gates ?? []).filter((g) => {
+        if (!g.gate) return false;
+        const type = g.ref.split("/")[0];
+        const alone = evaluation.gates.filter((x) => x.ref.startsWith(type + "/")).length === 1;
+        const v = d.breakdown.gates[g.ref] ?? (alone ? d.breakdown.scores[type] : null);
+        return typeof v === "number" && v < 1;
+      }).map((g) => g.ref);
+      const hasJudge = Boolean(evaluation?.judge);
+      const judge = typeof d.scores.judge === "number" ? d.scores.judge : null;
+      const category = failureCategory({ redGuards: red, judge, hasJudge, threshold });
+      d.failure = category;
+      const guard = red.map((ref) => d.breakdown.gate_reasons?.[ref] ? { ref, ...d.breakdown.gate_reasons[ref] } : { ref, check: null, text: `${ref}: czerwony` })[0] ?? null;
+      const weakest = Object.entries(d.breakdown.criteria).sort((a, b) => a[1] - b[1])[0];
+      failureList.push({
+        task, model: m.model_id, trial: d.trial, category, judge, threshold, total: d.total,
+        guards_red: red,
+        reason: category === "requirement" || category === "both"
+          ? guard?.text ?? null
+          : weakest ? `${weakest[0]} ${weakest[1].toFixed(2)}${d.breakdown.why[weakest[0]] ? ": " + d.breakdown.why[weakest[0]] : ""}` : null,
+        check: guard?.check ?? null,
+      });
+    }
+  }
+
+  // Lista kontrolna zadania (tylko gdy rubryka ją deklaruje).
+  const checklist = evaluation?.judge?.checklist?.length
+    ? checklistSummary(evaluation.judge.checklist, measured.flatMap((m) => m.trials_detail.map((d) => ({ model: m.model_id, trial: d.trial, passed: d.passed, checklist: d.breakdown.checklist }))))
+    : null;
   for (const m of models) {
-    if (m.excluded) warnings.push(task + " × " + m.model_id + ": wykluczone próby: " + m.excluded);
+    if (m.excluded) warn("excluded", task + " × " + m.model_id + ": wykluczone próby: " + m.excluded, "review", task);
     const n = m.trials_detail?.filter(d => d.timed_out).length ?? 0;
     if (n) timeouts.set(m.model_id, (timeouts.get(m.model_id) ?? 0) + n);
   }
@@ -700,10 +824,11 @@ for (const task of new Set([...dirs(resultsRoot), ...dirs(attemptsRoot).filter(t
 
   tasks.push({
     task,
-    reference: { sha: reference.sha, prod_lines: reference.prod_lines ?? null, test_lines: reference.test_lines ?? null, prod_files: reference.prod_files ?? null, reason: reference.reason ?? null },
+    reference: { sha: reference.sha, prod_lines: reference.prod_lines ?? null, test_lines: reference.test_lines ?? null, prod_files: reference.prod_files ?? null, reason: reference.reason ?? null, kind: reference.kind, code_metrics: reference.code_metrics },
     site_rows: siteRows,
     site_stamps: rawStamps,
     evaluation,
+    ...(checklist ? { checklist } : {}),
     pass_threshold: threshold,
     // kolejność prezentacji = kolejność rankingu (niezawodność, potem cena),
     // nie mediana: mediana mówi jak dobra była udana próba, nie jak często
@@ -770,20 +895,36 @@ const measuredRows = (t) => t.models.filter((m) => m.trials > 0);
 const judgeOfPasses = new Map(
   decisionTasks.map((t) => [t.task, new Map(measuredRows(t).filter((m) => m.quality?.judge != null).map((m) => [m.model_id, m.quality.judge]))]),
 );
+// Luka bloku jakości dotyczy tylko rubryk BEZ deklaracji `facets` — rubryka,
+// która deklaruje własne fasety, porównuje się na nich.
 const rubricGaps = decisionTasks
+  .filter((t) => t.evaluation?.judge?.facets_source !== "rubric")
   .map((t) => ({ task: t.task, missing: QUALITY_CRITERIA.filter((c) => !(t.evaluation?.judge?.criteria ?? []).some((x) => x.name === c)) }))
   .filter((g) => g.missing.length);
+// Fasety ponad zadaniami: domyślny zestaw (gdy choć jedno zadanie go używa),
+// potem zadeklarowane, w kolejności pierwszego wystąpienia.
+const facetList = [...new Set([
+  ...(decisionTasks.some((t) => t.evaluation?.judge?.facets_source !== "rubric") || !decisionTasks.length ? DEFAULT_FACETS : []),
+  ...decisionTasks.flatMap((t) => (t.evaluation?.judge?.facets_source === "rubric" ? t.evaluation.judge.facets : [])),
+])];
+const codeTasks = new Set(decisionTasks.filter((t) => t.reference.code_metrics).map((t) => t.task));
 
 const qualityModels = [...new Set(decisionTasks.flatMap((t) => measuredRows(t).map((m) => m.model_id)))].sort().map((model) => {
   const rows = decisionTasks.map((t) => measuredRows(t).find((m) => m.model_id === model)).filter(Boolean);
   const q = rows.map((m) => m.quality).filter(Boolean);
   const avg = (xs) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
   const criteria = {};
-  for (const c of QUALITY_CRITERIA) {
+  for (const c of facetList) {
     const xs = q.map((x) => x.criteria[c]).filter((v) => typeof v === "number");
     criteria[c] = { mean: avg(xs), tasks: xs.length };
   }
   const cpp = rows.map((m) => m.expected_cost_per_pass).filter((v) => v !== null);
+  // Metryki kodu tylko z zadań z referencyjną zmianą kodu; bez nich null (ukryte).
+  const qCode = decisionTasks
+    .filter((t) => codeTasks.has(t.task))
+    .map((t) => measuredRows(t).find((m) => m.model_id === model)?.quality)
+    .filter(Boolean);
+  const anyCode = decisionTasks.some((t) => codeTasks.has(t.task) && measuredRows(t).some((m) => m.model_id === model));
   return {
     model,
     tasks: rows.length,
@@ -791,9 +932,9 @@ const qualityModels = [...new Set(decisionTasks.flatMap((t) => measuredRows(t).m
     pass_rate_mean: avg(rows.map((m) => m.pass_rate)),
     judge_of_passes: q.length ? bootstrapOrNull(q.map((x) => x.judge).filter((v) => typeof v === "number")) : null,
     criteria,
-    size_vs_reference_median: median(q.map((x) => x.size_vs_reference).filter((v) => typeof v === "number")),
-    test_lines_median: median(q.map((x) => x.test_lines).filter((v) => typeof v === "number")),
-    outside_reference_files: q.reduce((a, x) => a + (x.outside_reference_files ?? 0), 0),
+    size_vs_reference_median: median(qCode.map((x) => x.size_vs_reference).filter((v) => typeof v === "number")),
+    test_lines_median: median(qCode.map((x) => x.test_lines).filter((v) => typeof v === "number")),
+    outside_reference_files: anyCode ? qCode.reduce((a, x) => a + (x.outside_reference_files ?? 0), 0) : null,
     // średnia po zadaniach z choć jednym zaliczeniem; zadania bez zaliczenia
     // nie mają tej liczby (tasks_with_pass < tasks mówi, ile ich jest)
     cost_per_pass_mean: avg(cpp),
@@ -814,7 +955,7 @@ for (const t of decisionTasks) {
     const lost = Object.entries(x.breakdown.criteria)
       .filter(([, v]) => v < 1)
       .sort((a, b) => a[1] - b[1])
-      .map(([name, v]) => ({ criterion: name, score: v, quality_block: QUALITY_CRITERIA.includes(name), why: x.breakdown.why[name] ?? null }));
+      .map(([name, v]) => ({ criterion: name, score: v, quality_block: facetsOf(t.evaluation).includes(name), why: x.breakdown.why[name] ?? null }));
     belowBest.push({ task: t.task, model: m.model_id, trial: x.trial, judge: j, best, lost });
   }
 }
@@ -852,13 +993,189 @@ const qualityDecision = {
       : null,
 };
 
-for (const [model, n] of timeouts) if (n >= 2) warnings.push(model + ": timeout × " + n);
-const health = { status: warnings.length ? "review" : taskRates.size ? "no_alerts" : "unmeasured", warnings, timeouts: Object.fromEntries(timeouts) };
+for (const [model, n] of timeouts) if (n >= 2) warn("timeout", model + ": timeout × " + n);
+healthItems.sort((a, b) => IMPACT[a.severity] - IMPACT[b.severity]);
+warnings.push(...healthItems.filter((i) => i.severity !== "info").map((i) => i.text));
+const health = {
+  status: warnings.length ? "review" : taskRates.size ? "no_alerts" : "unmeasured",
+  warnings,
+  timeouts: Object.fromEntries(timeouts),
+  // Notki bez wpływu na werdykt (np. przebudowa obrazu z tym samym toolchainem).
+  notes: healthItems.filter((i) => i.severity === "info").map((i) => i.text),
+  // Wszystkie pozycje z wagą, od największego wpływu.
+  items: healthItems,
+};
+const qualityNoteBase = qualityDecision.note;
 if (warnings.length) {
   qualityDecision.provisional = true;
   qualityDecision.note = warnings.join(" · ") + " " + (qualityDecision.note ?? "");
 }
+/** Lista kontrolna ponad zadaniami: per model średni odsetek trafień i uporczywe braki. */
+function checklistAcross() {
+  const withList = decisionTasks.filter((t) => t.checklist);
+  if (!withList.length) return null;
+  const models = [...new Set(withList.flatMap((t) => t.checklist.models.map((m) => m.model)))].sort();
+  return {
+    tasks: withList.map((t) => t.task),
+    models: models.map((model) => {
+      const rows = withList.map((t) => t.checklist.models.find((m) => m.model === model)).filter((m) => m && m.mean !== null);
+      const items = withList.flatMap((t) => Object.values(t.checklist.models.find((m) => m.model === model)?.hit_rate ?? {})).filter((v) => v !== null);
+      return {
+        model,
+        tasks: rows.length,
+        items_scored: items.length,
+        hit_rate_mean: items.length ? items.reduce((a, b) => a + b, 0) / items.length : null,
+        consistent_misses: withList.flatMap((t) => t.checklist.consistent_misses.filter((c) => c.model === model).map((c) => ({ task: t.task, ...c }))),
+      };
+    }),
+    universal_misses: withList.flatMap((t) => t.checklist.universal_misses.map((id) => ({ task: t.task, id }))),
+  };
+}
+
+// --- taksonomia porażek ponad zadaniami ---
+const failureModels = [...new Set([...failureList.map((f) => f.model), ...excludedList.map((e) => e.model)])].sort();
+const failures = {
+  categories: {
+    substance: "sędzia sam poniżej progu — praca słaba na własnych warunkach",
+    requirement: "czerwony guard przy ocenie sędziego ≥ progu — dobra praca, oblany stwierdzony wymóg",
+    both: "czerwony guard i sędzia poniżej progu",
+    other: "nie da się przypisać (wynik sprzed bramki albo brak rozbicia)",
+  },
+  by_model: failureModels.map((model) => {
+    const mine = failureList.filter((f) => f.model === model);
+    const ex = excludedList.filter((e) => e.model === model);
+    const count = (k) => mine.filter((f) => f.category === k).length;
+    return {
+      model,
+      substance: count("substance"), requirement: count("requirement"), both: count("both"), other: count("other"),
+      excluded: { infra: ex.filter((e) => e.kind === "infra").length, quota: ex.filter((e) => e.kind === "quota").length, stopped: ex.filter((e) => e.kind === "stopped").length },
+    };
+  }),
+  list: failureList,
+  excluded: excludedList,
+};
+
+// --- werdykt: pytanie → odpowiedź → pewność → co by ją obaliło ---
+// Liczony wyłącznie z pól powyżej; narracja składana z tych pól.
+const scopeTasks = decisionTasks.filter((t) => measuredRows(t).length);
+const decisionsDeclared = scopeTasks.map((t) => backlogMeta.get(t.task)?.decision).filter(Boolean);
+const decisionCounts = [...decisionsDeclared.reduce((m, d) => m.set(d, (m.get(d) ?? 0) + 1), new Map())].sort((a, b) => b[1] - a[1]);
+const question = questionArg
+  ? { text: questionArg, source: "flag", tasks: scopeTasks.map((t) => t.task), variants: [] }
+  : decisionCounts.length
+    ? {
+        text: decisionCounts[0][0],
+        source: "backlog",
+        tasks: scopeTasks.filter((t) => backlogMeta.get(t.task)?.decision === decisionCounts[0][0]).map((t) => t.task),
+        // Inne pytania zadań w zakresie — werdykt odpowiada na wszystkie naraz, więc widać je obok.
+        variants: decisionCounts.slice(1).map(([text, n]) => ({ text, tasks: n })),
+        undeclared_tasks: scopeTasks.length - decisionsDeclared.length,
+      }
+    : { text: null, source: null, tasks: scopeTasks.map((t) => t.task), variants: [] };
+
+const pickModel = qualityDecision.pick;
+const pairOf = (a, b) => {
+  const c = paired.all.find((x) => (x.a === a && x.b === b) || (x.a === b && x.b === a));
+  if (!c) return null;
+  const flip = c.a !== a;
+  return {
+    shared_tasks: c.shared_tasks,
+    wins: flip ? c.b_wins : c.a_wins, ties: c.ties, losses: flip ? c.a_wins : c.b_wins,
+    mean_diff_pp: Math.round((flip ? -c.mean_diff : c.mean_diff) * 100),
+    p: c.sign_test_p, resolved: c.resolved,
+  };
+};
+const qm = new Map(qualityModels.map((m) => [m.model, m]));
+const rivals = pickModel
+  ? qualityModels.filter((m) => m.model !== pickModel && pairOf(pickModel, m.model))
+      .sort((a, b) => Number(alive.has(b.model)) - Number(alive.has(a.model)) || (b.pass_rate_mean ?? 0) - (a.pass_rate_mean ?? 0) || a.model.localeCompare(b.model))
+  : [];
+const comparisons = rivals.map((r) => {
+  const pj = qm.get(pickModel)?.judge_of_passes?.mean ?? null;
+  const rj = r.judge_of_passes?.mean ?? null;
+  const pc = qm.get(pickModel)?.cost_per_pass_mean ?? null;
+  return {
+    pick: pickModel, rival: r.model, still_in: alive.has(r.model),
+    reliability: pairOf(pickModel, r.model),
+    quality: pj !== null && rj !== null ? { pick: pj, rival: rj, diff: pj - rj, within_noise: Math.abs(pj - rj) <= JUDGE_NOISE + 1e-9 } : null,
+    price: pc !== null && r.cost_per_pass_mean !== null ? { pick: pc, rival: r.cost_per_pass_mean } : null,
+  };
+});
+const rival = rivals[0]?.model ?? null;
+const sharedFor = (a, b) => decisionTasks
+  .map((t) => {
+    const ra = measuredRows(t).find((m) => m.model_id === a);
+    const rb = measuredRows(t).find((m) => m.model_id === b);
+    if (!ra || !rb) return null;
+    const cell = (row) => row.trials_detail.map((d) => ({ trial: d.trial, passed: d.passed, judge: typeof d.scores.judge === "number" ? d.scores.judge : null, category: d.failure ?? null }));
+    return { task: t.task, pick: cell(ra), rival: cell(rb) };
+  })
+  .filter(Boolean);
+const rel = rival ? pairOf(pickModel, rival) : null;
+const observed = rel ? Math.abs(rel.mean_diff_pp) / 100 : null;
+const neededForObserved = observed !== null && observed >= 0.05 ? tasksNeeded(observed) : null;
+const scopeClasses = classes.filter((c) => c.class !== "anchor" && scopeTasks.some((t) => (classOf.get(t.task) ?? "(bez klasy)") === c.class));
+const scopeTrials = scopeTasks.reduce((a, t) => a + measuredRows(t).reduce((b, m) => b + m.trials, 0), 0);
+const thinCells = scopeTasks.flatMap((t) => measuredRows(t).filter((m) => m.trials < 3).map((m) => `${t.task} × ${m.model_id}`));
+const confidenceReasons = [
+  ...(warnings.length ? [`${plural(warnings.length, "ostrzeżenie blokuje", "ostrzeżenia blokują", "ostrzeżeń blokuje")} werdykt (health: review)`] : []),
+  ...(resolvableGap(decisionRates.size) === null ? [`${plural(decisionRates.size, "zadanie", "zadania", "zadań")} — poniżej 6 żadna różnica skuteczności nie jest rozstrzygalna testem znaków`] : []),
+  ...scopeClasses.filter((c) => c.claim === "hypothesis").map((c) => `klasa ${c.class}: ${plural(c.tasks, "zadanie", "zadania", "zadań")} — hipoteza, nie twierdzenie o klasie (potrzeba ≥ 5)`),
+  ...(thinCells.length ? [`komórki poniżej 3 prób: ${thinCells.join(", ")}`] : []),
+  ...(judgeNoiseArg === null ? [`szum sędziego założony (${JUDGE_NOISE}), niezmierzony`] : []),
+];
+const verdict = {
+  question,
+  answer: {
+    pick: pickModel,
+    provisional: qualityDecision.provisional,
+    decided_by: qualityDecision.decided_by,
+    order: qualityDecision.order,
+    still_in: qualityDecision.still_in,
+    dropped: qualityDecision.dropped,
+  },
+  comparisons,
+  confidence: {
+    level: pickModel && !qualityDecision.provisional ? "resolved" : pickModel ? "provisional" : "none",
+    tasks: scopeTasks.length,
+    trials: scopeTrials,
+    reasons: confidenceReasons,
+  },
+  overturn: {
+    rival,
+    threshold,
+    gap: rel
+      ? {
+          observed_pp: Math.abs(rel.mean_diff_pp),
+          tasks_now: rel.shared_tasks,
+          // Ile wspólnych zadań rozstrzyga obserwowaną różnicę (α=0.05, moc 0.8); null = różnica < 5 pp.
+          tasks_needed: neededForObserved,
+          tasks_more: neededForObserved === null ? null : Math.max(0, neededForObserved - rel.shared_tasks),
+        }
+      : null,
+    closest_flip: rival ? closestFlip(sharedFor(pickModel, rival), { threshold, noise: JUDGE_NOISE }) : null,
+    // Pozycje blokujące, zgrupowane po rodzaju i wadze (pełne teksty: health.warnings).
+    gated_by: [...healthItems.filter((i) => i.severity !== "info").reduce((m, i) => {
+      const key = `${i.kind}\0${i.severity}`;
+      const g = m.get(key) ?? { kind: i.kind, severity: i.severity, count: 0, tasks: [], first: i.text };
+      g.count++;
+      if (i.task && !g.tasks.includes(i.task)) g.tasks.push(i.task);
+      return m.set(key, g);
+    }, new Map()).values()],
+  },
+};
+// Porażki w werdykcie: per model liczba z kategorii i pierwszy powód.
+verdict.failures = failures.by_model
+  .map((m) => ({
+    model: m.model,
+    counts: { substance: m.substance, requirement: m.requirement, both: m.both, other: m.other },
+    first: failureList.find((f) => f.model === m.model) ?? null,
+  }))
+  .filter((m) => m.first);
+verdict.narrative = verdictNarrative(verdict);
+
 const out = {
+  verdict,
   health,
   generated_at: new Date().toISOString(),
   root,
@@ -883,13 +1200,18 @@ const out = {
   quality: {
     judge_noise: JUDGE_NOISE,
     judge_noise_source: judgeNoiseArg === null ? "założony (0.1), niezmierzony w tej instancji" : "podany flagą --judge-noise",
-    criteria: QUALITY_CRITERIA,
+    criteria: facetList,
+    // Skąd fasety: per zadanie "rubric" (zadeklarowane) albo "default" (zestaw kodowy).
+    facets_by_task: Object.fromEntries(decisionTasks.map((t) => [t.task, { facets: facetsOf(t.evaluation), source: t.evaluation?.judge?.facets_source ?? "default" }])),
+    code_metrics_tasks: codeTasks.size,
+    checklist: checklistAcross(),
     rubric_gaps: rubricGaps,
     models: qualityModels,
     paired: pairedQuality,
     below_best: belowBest,
     decision: qualityDecision,
   },
+  failures,
   excluded_paid_usd: paidTotal(excludedCosts),
   total_paid_usd: paidTotal([...tasks, ...excludedCosts]),
   total_spend_usd: tasks.reduce((s, t) => s + t.spend_usd, 0),
@@ -924,7 +1246,10 @@ if (htmlPath) {
     // a brak flagi zostawia domyślkę szablonu — stąd undefined, nie "".
     heading: {
       title,
-      ...(warnings.length ? { lede: ["Wymaga weryfikacji", ...warnings, headLede].filter(Boolean).join(" · ") } : headLede === undefined ? {} : { lede: headLede }),
+      // Ostrzeżenia w pełnym brzmieniu są w bloku werdyktu pod nagłówkiem — tu tylko sygnał.
+      ...(warnings.length
+        ? { lede: [`Wymaga weryfikacji: ${plural(warnings.length, "ostrzeżenie wstrzymuje", "ostrzeżenia wstrzymują", "ostrzeżeń wstrzymuje")} werdykt (szczegóły niżej)`, headLede].filter(Boolean).join(" · ") }
+        : headLede === undefined ? {} : { lede: headLede }),
       ...(headEyebrow === undefined ? {} : { eyebrow: headEyebrow }),
     },
     generated_at: out.generated_at,
@@ -932,7 +1257,13 @@ if (htmlPath) {
     runs: [{ id: "summary", generated_at: out.generated_at, total_cost_usd: out.total_spend_usd, total_paid_usd: out.total_paid_usd, trials: 0 }],
     // Jakość i cena — pole opcjonalne szablonu, jak evaluation: podaje je
     // tylko ten skill, więc w `bench leaderboard` sekcji nie ma.
-    quality: out.quality,
+    // Ostrzeżenia stoją w bloku werdyktu — notka sekcji jakości bez ich powtórzenia.
+    quality: { ...out.quality, decision: { ...out.quality.decision, note: qualityNoteBase } },
+    // Werdykt na górze strony, porażki i zdrowie — pola opcjonalne szablonu,
+    // podaje je tylko ten skill (bench leaderboard ich nie ma).
+    verdict: out.verdict,
+    failures: out.failures,
+    health: out.health,
     tasks: out.tasks.map((t) => ({
       task: t.task,
       eras: [{
@@ -944,6 +1275,7 @@ if (htmlPath) {
         // Jak oceniane jest zadanie — pole opcjonalne szablonu; leaderboard
         // go nie podaje, więc tam karta kryteriów się nie pojawia.
         evaluation: t.evaluation,
+        ...(t.checklist ? { checklist: t.checklist } : {}),
         runs: [{ run_id: "summary", generated_at: out.generated_at, rows: t.site_rows }],
       }],
     })),

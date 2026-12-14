@@ -2,7 +2,8 @@
 
 One entry per accepted change. The runner doesn't score it; `bench
 backlog` reads it to derive each order's stage, and bench-analysis
-reads Class.
+reads Class, Decision (the question its verdict answers first),
+Reference and Reference kind.
 
 **Status** is only a decision: `pending` (the order stands) or
 `dropped` (with a one-sentence reason; entries are never deleted).
@@ -41,6 +42,10 @@ dropped. Progress comes from `bench backlog`.
   beyond Coupled names>
 - **Pin**: <full SHA, the change's parent>
 - **Reference**: <full SHA of the change, never shown to the agent>
+- **Reference kind**: <optional: `code` (default when absent: the
+  reference commit is a code change, so bench-analysis compares diff
+  size, test lines and files against it) or what it is otherwise, e.g.
+  `document` / `none` (code metrics hidden for this task)>
 - **Hidden tests**: <test files used; files or cases dropped and why;
   shape flags kept as contract (stated in the prompt) or to loosen>
 - **Coupled names**: <names the tests assert that the change introduced,

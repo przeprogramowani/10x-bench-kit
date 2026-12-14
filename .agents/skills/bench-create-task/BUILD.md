@@ -180,6 +180,14 @@ and don'ts. Every rubric carries the quality block under its fixed
 names (`scope-discipline`, `convention-fit`, `diff-economy`,
 `tests-for-change`), anchored for this task: it is what lets
 bench-analysis compare models on how they build when they all pass.
+Work that is not a code change declares its own quality `facets` in
+the rubric frontmatter instead, and the order says so with
+`Reference kind` (anything but `code` hides the code-size metrics).
+When the rubric grades against a list (key findings, acceptance
+points, issues a review must catch), declare it as `checklist` too:
+the judge then reports each item and bench-analysis shows which items
+a model misses every time (RUBRIC_AUTHORING.md, "Declarations for the
+analysis").
 
 ### 7. `task.yaml`
 

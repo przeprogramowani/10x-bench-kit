@@ -21,8 +21,10 @@ task's `evaluation[]` as `judge/<task-name>-rubric`. One rubric per
 task — rubrics are not shared across tasks, so there is no reuse
 decision to make; `default-rubric` in the pool is a generic format
 example, not a fallback for real tasks. What *is* shared is the
-**quality block** below: four criteria with fixed names that every
-rubric carries, anchored for this task.
+**quality facets**: the criteria bench-analysis compares across tasks.
+For a task that changes code they are the **quality block** below
+(four fixed names); a rubric for another kind of work declares its own
+(`facets`, below).
 
 ## Two blocks: the task's axes and the quality block
 
@@ -82,6 +84,85 @@ Rules for the block:
   missed (a race, a too-strict validator, a changed error contract)
   belongs to the task's axes; the quality block grades how the work is
   built, so the two signals stay separate in the analysis.
+
+## Declarations for the analysis: `facets` and `checklist`
+
+Two optional frontmatter keys tell bench-analysis what to render. The
+analysis knows nothing about task kinds. It renders what a rubric
+declares, and a rubric that declares nothing renders exactly as before.
+
+- **`facets`**: a list of criterion names (keys of `weights`) that
+  form this rubric's quality facets. bench-analysis averages each facet
+  across the tasks that carry it, and below-best reports mark the
+  facet criteria. **Without `facets`** the facets are the quality block
+  above (the default for code-changing work), and a rubric missing one
+  of the four is listed under `rubric_gaps`. A rubric whose work is
+  not a code change (research, review, docs, a migration plan…)
+  declares facets that mean the same thing across its kind, e.g.
+  `findings-correctness`, `evidence-and-reasoning`, `convention-fit`.
+  Reuse names across rubrics of one kind: the cross-task comparison
+  exists only for names that repeat.
+- **`checklist`**: declared items `{ id, label }` (1–60, ids of
+  letters, digits, `_ . -`) that the judge reports one by one as
+  `hit` / `partial` / `miss`. The runner appends a checklist section to
+  the judge prompt and stores the per-item result in `judge.json`
+  (`checklist`, plus `checklist_problem` when an item came back
+  without a status). **The checklist never enters the score**: the
+  criteria and their weights still grade the attempt. Use it when the
+  rubric already grades against a list (key findings, acceptance
+  points, issues a review must catch); bench-analysis then draws an
+  items × attempts heatmap per task, hit rates per model, and the items
+  a model misses in every trial. Keep the scoring criteria's anchors
+  (e.g. "8 or 9 of K1–K9") as they are: the checklist reports, the
+  criterion scores.
+
+Code metrics follow the **backlog**, not the rubric: the order's
+`Reference kind` (BACKLOG_TEMPLATE.md) says whether the reference
+commit is a code change. Only `code` (the default) makes size against
+the reference, test lines and files outside the reference meaningful;
+any other kind hides them.
+
+**Opting in on an existing rubric is a rubric change**: `facets` and
+`checklist` live in the rubric file, and a checklist changes the judge
+prompt. Bump `version`, then re-evaluate the preserved attempts
+(`bench evaluate`, no new attempts). Until then the results are the
+previous era, and `bench changes` blocks an unbumped edit. Rubrics
+without these keys keep working unchanged: same prompt, same scores.
+
+Three examples of different kinds:
+
+```yaml
+# Bugfix: acceptance points from the issue and the review, quality block as facets (default)
+version: "2"
+weights: { fix-correctness: 0.6, scope-discipline: 0.1, convention-fit: 0.1, diff-economy: 0.1, tests-for-change: 0.1 }
+checklist:
+  - { id: A1, label: "Rounding happens once, at the total, not per line" }
+  - { id: A2, label: "Zero-quantity lines keep a zero total" }
+  - { id: A3, label: "Regression test for the reported cart" }
+```
+
+```yaml
+# Research: key findings from the reference document, own facets
+version: "2"
+weights: { findings-coverage: 0.35, findings-correctness: 0.4, evidence-and-reasoning: 0.1, convention-fit: 0.1, scope-discipline: 0.05 }
+facets: [findings-correctness, evidence-and-reasoning, convention-fit, scope-discipline]
+checklist:
+  - id: K1
+    label: "Rank/capability model lives in code (three ranks, presets)"
+  - id: K2
+    label: "DB constraint forbids a course-scoped author"
+```
+
+```yaml
+# Code review: issues the review must catch, own facets
+version: "1"
+weights: { issues-caught: 0.6, false-positives: 0.2, actionability: 0.2 }
+facets: [false-positives, actionability]
+checklist:
+  - { id: R1, label: "Race between cache write and invalidation" }
+  - { id: R2, label: "Error contract of /api/orders changed (500 → 200 with error body)" }
+  - { id: R3, label: "Migration is not reversible" }
+```
 
 ## Format contract (checked by `bench validate`)
 
@@ -314,10 +395,15 @@ rubric once — a minute instead of a wasted measurement:
       misplaced"), or both. A decisive axis is decisive only if losing
       it loses the task.
 
-- [ ] **The quality block is complete.** `scope-discipline`,
-      `convention-fit`, `diff-economy` and `tests-for-change` are all
-      present under exactly these names, 0.05–0.15 each, with anchors
-      written for this task; the task's axes carry at least 0.6.
+- [ ] **The quality facets are declared.** Code-changing work:
+      `scope-discipline`, `convention-fit`, `diff-economy` and
+      `tests-for-change` are all present under exactly these names,
+      0.05–0.15 each, with anchors written for this task; the task's
+      axes carry at least 0.6. Other work: `facets` lists the criteria
+      that mean the same across its kind, under names reused by its
+      sibling rubrics. When the rubric grades against a list (findings,
+      acceptance points, issues to catch), that list is also declared
+      as `checklist`.
 
 Plus the format checks: weights sum to 1 and match the JSON block;
 anti-nitpicking clause and conciseness contract verbatim; `version`
@@ -328,8 +414,9 @@ does not fix.
 
 The rubric path, the criteria/weights table with the source axis of
 each criterion (quality-block criteria: "quality block" plus the
-order's axis folded into it, if any), and the criterion you're least
-sure the judge will resolve.
+order's axis folded into it, if any), the declared `facets` and
+`checklist` (or "default facets, no checklist"), and the criterion
+you're least sure the judge will resolve.
 
 ## After the first run
 

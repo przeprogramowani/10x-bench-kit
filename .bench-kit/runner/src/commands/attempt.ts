@@ -72,6 +72,7 @@ import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { findInstanceRoot, loadConfig, loadTask } from "../lib/instance.ts";
 import { attemptImageTag, baseImageTag, cliImageTag, detectEngine, engineMemoryBytes, ensureAttemptImage, ensureBaseImage, ensureCliImage, imageId, resourceLimitArgs, sh, shAsync, signalFromExit } from "../lib/containers.ts";
 import { hashTaskDir } from "../lib/era.ts";
+import { toolchainFingerprint } from "../lib/environment.ts";
 import { writeRunMarker } from "../lib/matrix.ts";
 import { planMatrix, readRunningMarker } from "../lib/plan.ts";
 import { imageExists, prepareTaskImage, sanitize, type PreparedTask } from "../lib/prepare.ts";
@@ -589,6 +590,16 @@ export async function attemptCommand(args: string[]): Promise<number> {
     const repoUrls = new Map(config.base_repos.map((r) => [r.name, r.url]));
     const prepared = new Map<string, PreparedTask>();
     const environmentId = sh(engine, ["image", "inspect", "--format", "{{.Id}}", baseImage]).stdout.trim() || undefined;
+    // Toolchain beside the digest: bench-analysis tells a kit rebuild (same
+    // toolchain, new digest) from a real toolchain change by this id.
+    const toolchain = (() => {
+      try {
+        const env = JSON.parse(sh(engine, ["image", "inspect", "--format", "{{json .Config.Env}}", baseImage]).stdout.trim() || "null");
+        return Array.isArray(env) ? toolchainFingerprint(env.filter((e): e is string => typeof e === "string"), baseImage) : undefined;
+      } catch {
+        return undefined;
+      }
+    })();
     const taskHashes = new Map<string, string>();
     for (const name of new Set(plan.filter((c) => c.numbers.length > 0).map((c) => c.task))) {
       const task = loadTask(root, name);
@@ -1014,6 +1025,7 @@ export async function attemptCommand(args: string[]): Promise<number> {
             pinned_commit: task.commit,
             task_hash: taskHashes.get(name),
             environment_id: environmentId,
+            ...(toolchain ? { toolchain } : {}),
             idle_s: idleSeconds,
             ...(quota ? { quota } : {}),
             failure_kind: quota ? "quota" : stopped ? "stopped" : resourceKill ? "signal" : providerError ? "provider" :

@@ -211,6 +211,16 @@ i nie jest częścią kontraktu próby.
   i `failure_kind` (`quota`, `signal`, `provider`, `harness`, `container`,
   `stopped`, `timeout`). Timeout pozostaje oceniany. Dane o środowisku
   pomagają wykryć różnice między próbami i nie zmieniają stempla ery.
+- **Toolchain** (od 0.47.0): `attempt.json.toolchain` =
+  `{id, declared, environment}` — odcisk toolchainu obrazu bazowego
+  (`lib/environment.ts` → `toolchainFingerprint`): zmienne `*_VERSION`
+  z konfiguracji obrazu (`NODE_VERSION`, `YARN_VERSION`…) i hash
+  `environment/` z tagu obrazu (`null` bez `environment/`). Ten sam
+  `id` przy innym `environment_id` = ten sam toolchain w przebudowanym
+  obrazie (np. release kitu) — bench-analysis pokazuje to jako notkę,
+  a różny `id` jako istotną zmianę środowiska. Brak pola = próba sprzed
+  0.47.0. Pole jest addytywne — `format` pozostaje `1`; stempla ery nie
+  zmienia.
 - **Atrybucja awarii**: `infra_failure`/`resource_kill`/`provider_error`
   w `attempt.json` wyłączają próbę z oceny zamiast wliczać zero do
   median; `bench evaluate` pomija je z warningiem. Awaria harnessu to też
@@ -273,7 +283,9 @@ Ocena dokłada do katalogu próby `eval-plan.json`, `checks.json`
 (guardy — exit codes i logi jako FAKTY), `checks.stamp.json` (z czego
 powstały: task_hash, hashe asercji puli, obraz oceny, patch — fold
 werdyktu reużywa guardów tylko przy pełnej zgodności), `judge.json` (werdykty
-z uzasadnieniem) i `result.json`, a kanoniczną kopię
+z uzasadnieniem; gdy rubryka deklaruje `checklist` — także `checklist`
+`{<id>: {status: hit|partial|miss|null, note}}` i ewentualne
+`checklist_problem`, addytywnie, bez wpływu na score) i `result.json`, a kanoniczną kopię
 `result.json` + `judge.json` zapisuje w repo:
 
 ```
