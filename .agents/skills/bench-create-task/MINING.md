@@ -109,7 +109,8 @@ One entry per candidate, per BACKLOG_TEMPLATE.md.
 - **Proposed by you:** Guidance level (a symptom-only issue reads as
   product-level, a PR naming the module as directional), Time limit,
   Evaluation axis (what reviewers asked for or pushed back on),
-  Description (intent only).
+  Description (intent only, opening with one plain sentence), Title
+  (the task's name in plain language, for the executive page).
 - **Confirmed by the user, once per batch:** Class (from the class
   hint) and Decision. Use the selected IDs from `defaults.models`,
   including profile names. When comparable prices are known, the default

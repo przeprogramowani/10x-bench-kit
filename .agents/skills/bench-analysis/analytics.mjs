@@ -208,7 +208,13 @@ export function parseBacklogMeta(text) {
     // (document, none, …) wyłącza metryki kodu dla zadania.
     const rawKind = f.get("reference kind");
     const referenceKind = rawKind && !rawKind.startsWith("<") ? rawKind.split(/[\s—–(;,]/)[0].toLowerCase() || null : null;
-    meta.set(name, { class: klass, reference, decision, reference_kind: referenceKind });
+    // Nazwa dla człowieka (pole "Title") i opis zamiaru ("Description") —
+    // widok dla zarządu pokazuje je zamiast sluga zadania.
+    const plain = (key) => {
+      const raw = f.get(key);
+      return raw && !raw.startsWith("<") ? raw : null;
+    };
+    meta.set(name, { class: klass, reference, decision, reference_kind: referenceKind, title: plain("title"), description: plain("description") });
   }
   return meta;
 }
