@@ -90,6 +90,17 @@ export const AttemptSchema = z.object({
   failure_kind: z.enum(["quota", "stopped", "signal", "provider", "harness", "container", "timeout"]).nullable().optional(),
   idle_s: z.number().nonnegative().nullable().optional(),
   environment_id: z.string().min(1).optional(),
+  /**
+   * Toolchain fingerprint of the base image (lib/environment.ts →
+   * toolchainFingerprint): `*_VERSION` declarations of the image config and
+   * the environment/ hash. Equal `id` with a different `environment_id` =
+   * the same toolchain in a rebuilt image. Absent = attempt from before 0.47.0.
+   */
+  toolchain: z.object({
+    id: z.string().min(1),
+    declared: z.record(z.string(), z.string()),
+    environment: z.string().nullable(),
+  }).optional(),
   /** Commit startowy workspace'u (punkt odniesienia patch.diff). */
   start_sha: z.string().regex(/^[0-9a-f]{40}$/),
   /** Pinowany commit repo bazowego z task.yaml w chwili próby. */

@@ -492,6 +492,9 @@ function qualityHtml(q) {
   const ms = q.models;
   const pct = v => (v === null || v === undefined) ? "—" : fmt.score(v);
   const critCols = (q.criteria || []).filter(c => ms.some(m => m.criteria[c] && m.criteria[c].tasks > 0));
+  // Metryki kodu (rozmiar wobec referencji, pliki poza nią) tylko, gdy choć
+  // jedno zadanie ma referencyjną zmianę kodu — inaczej kolumny są ukryte, nie zerowe.
+  const codeCols = q.code_metrics_tasks === undefined || q.code_metrics_tasks > 0;
   const verdict = d.pick
     ? '<div class="verdict' + (d.provisional ? " weak" : "") + '"><div class="vlabel">Wniosek — skuteczność, potem jakość, potem cena</div>' +
       '<div class="vpick">' + esc(short(d.pick)) + '</div>' +
@@ -504,17 +507,17 @@ function qualityHtml(q) {
   const table = '<div class="card"><table><thead><tr><th>Model</th>' +
     '<th class="num" ' + tipAttr("Na ilu zadaniach model ma choć jedną zaliczoną próbę. Jakość liczona jest tylko z tych prób — niezaliczone liczy już skuteczność.") + '>Zaliczone zadania <span class="q">?</span></th>' +
     '<th class="num" ' + tipAttr("Średnia z zadań: ocena sędziego zaliczonych prób (0–1), z 95% przedziałem po zadaniach. Różnice mniejsze niż szum sędziego (" + q.judge_noise + ") to ta sama ocena.") + '>Jakość zaliczonych <span class="q">?</span></th>' +
-    critCols.map(c => '<th class="num" ' + tipAttr("Kryterium bloku jakości rubryki (" + c + "), średnia z zadań, których rubryka je ma.") + '>' + esc(QUALITY_LABEL[c] || c) + ' <span class="q">?</span></th>').join("") +
-    '<th class="num" ' + tipAttr("Mediana z zadań: linie kodu (bez testów) w diffie modelu ÷ linie kodu w zmianie referencyjnej, którą napisał człowiek. Poniżej 1 — zwięźlej niż referencja; mała liczba nie jest zaletą, jeśli zabrakło wymagania (patrz jakość).") + '>Rozmiar vs referencja <span class="q">?</span></th>' +
-    '<th class="num" ' + tipAttr("Suma plików kodu, które model zmienił, a referencja nie ruszała — sygnał wychodzenia poza zakres.") + '>Pliki poza referencją <span class="q">?</span></th>' +
+    critCols.map(c => '<th class="num" ' + tipAttr("Faseta jakości (" + c + ") — kryterium rubryki zadeklarowane jako faseta albo z domyślnego bloku jakości; średnia z zadań, które ją mają (liczba w nawiasie).") + '>' + esc(QUALITY_LABEL[c] || c) + ' <span class="q">?</span></th>').join("") +
+    (codeCols ? '<th class="num" ' + tipAttr("Mediana z zadań: linie kodu (bez testów) w diffie modelu ÷ linie kodu w zmianie referencyjnej, którą napisał człowiek. Poniżej 1 — zwięźlej niż referencja; mała liczba nie jest zaletą, jeśli zabrakło wymagania (patrz jakość).") + '>Rozmiar vs referencja <span class="q">?</span></th>' +
+    '<th class="num" ' + tipAttr("Suma plików kodu, które model zmienił, a referencja nie ruszała — sygnał wychodzenia poza zakres.") + '>Pliki poza referencją <span class="q">?</span></th>' : "") +
     '<th class="num" ' + tipAttr(TIPS.costPass + " Średnia z zadań z zaliczeniem.") + '>Koszt dobrego wyniku <span class="q">?</span></th>' +
     '</tr></thead><tbody>' +
     ms.map(m => '<tr><td class="model"><span class="swatch" style="background:' + colorOf(m.model) + '"></span>' + esc(short(m.model)) + '<span class="full">' + esc(m.model) + '</span></td>' +
       '<td class="num">' + ofUnit(m.tasks_with_pass, m.tasks, "zadań") + '</td>' +
       '<td class="num"><b>' + (m.judge_of_passes ? fmt.score(m.judge_of_passes.mean) + '</b><span class="thin"> ' + fmt.score(m.judge_of_passes.lo) + "–" + fmt.score(m.judge_of_passes.hi) + "</span>" : "—</b>") + '</td>' +
       critCols.map(c => '<td class="num">' + pct(m.criteria[c].mean) + '<span class="thin"> (' + m.criteria[c].tasks + ")</span></td>").join("") +
-      '<td class="num">' + (m.size_vs_reference_median == null ? "—" : m.size_vs_reference_median.toFixed(2).replace(".", ",") + "×") + '</td>' +
-      '<td class="num">' + m.outside_reference_files + '</td>' +
+      (codeCols ? '<td class="num">' + (m.size_vs_reference_median == null ? "—" : m.size_vs_reference_median.toFixed(2).replace(".", ",") + "×") + '</td>' +
+      '<td class="num">' + (m.outside_reference_files == null ? "—" : m.outside_reference_files) + '</td>' : "") +
       '<td class="num"><b>' + (m.cost_per_pass_mean == null ? "brak" : fmt.cost(m.cost_per_pass_mean)) + '</b></td></tr>').join("") +
     "</tbody></table>" +
     '<p class="note">Pary zadanie po zadaniu (ocena zaliczonych prób, remis = różnica ≤ ' + q.judge_noise + ', szum ' + esc(q.judge_noise_source) + '): ' +
@@ -526,6 +529,11 @@ function qualityHtml(q) {
         (b.lost.length ? "<br>" + b.lost.slice(0, 2).map(l => "<i>" + esc(l.criterion) + "</i> " + fmt.score(l.score) + (l.why ? ": " + esc(l.why) : "")).join("<br>") : "") + "</li>").join("") +
       "</ul></div>"
     : "";
+  const cl = q.checklist && q.checklist.models && q.checklist.models.length
+    ? '<p class="note">Lista kontrolna rubryk (' + q.checklist.tasks.length + ' zadań): ' + q.checklist.models.map(m =>
+        esc(short(m.model)) + " trafia średnio " + (m.hit_rate_mean == null ? "—" : Math.round(m.hit_rate_mean * 100) + "%") +
+        " punktów" + (m.consistent_misses.length ? " · uporczywie pudłuje: " + m.consistent_misses.map(c => esc(c.id)).join(", ") : "")).join("; ") + ".</p>"
+    : "";
   const gaps = (q.rubric_gaps || []).length
     ? '<p class="note">Rubryki ' + q.rubric_gaps.length + ' zadań nie mają pełnego bloku jakości (' + esc(q.criteria.join(", ")) +
       ') — kolumny kryteriów liczą tylko zadania, które je mają (liczba w nawiasie). Pełne porównanie jakości daje rubryka z blokiem jakości (nowa wersja rubryki i re-ocena zachowanych prób).</p>'
@@ -533,7 +541,79 @@ function qualityHtml(q) {
   return '<section class="task"><h2>Jakość i cena — gdy kilka modeli zalicza</h2>' +
     '<p class="era-meta">Skuteczność mówi, czy praca przechodzi. Jakość mówi, jak jest zbudowana: ocena sędziego zaliczonych prób, ' +
     'kryteria wspólne dla wszystkich zadań i rozmiar zmian wobec referencji. Model odpada tylko na rozstrzygniętej różnicy; ' +
-    'wśród nierozróżnialnych decyduje cena.</p>' + verdict + table + below + gaps + "</section>";
+    'wśród nierozróżnialnych decyduje cena.</p>' + verdict + table + cl + below + gaps + "</section>";
+}
+
+// WERDYKT NA GÓRZE — pytanie, wstępna odpowiedź, pewność, co by ją obaliło.
+// Pole opcjonalne (DATA.verdict): podaje je bench-analysis; tekst to narracja
+// złożona z policzonych pól, strona niczego tu nie wylicza.
+function decisionHtml(v, health) {
+  if (!v) return "";
+  const a = v.answer || {};
+  const [q, ans, ...rest] = v.narrative || [];
+  const gating = (health && health.warnings) || [];
+  const notes = (health && health.notes) || [];
+  return '<section class="task decision"><div class="verdict' + (a.provisional || !a.pick ? " weak" : "") + (a.pick ? "" : " none") + '">' +
+    '<div class="vlabel">' + (v.question && v.question.text ? "Pytanie" : "Pytanie (niezadeklarowane)") + "</div>" +
+    '<div class="vq">' + esc(v.question && v.question.text ? v.question.text : (q || "").replace(/^Pytanie:\s*/, "")) + "</div>" +
+    (v.question && v.question.variants && v.question.variants.length
+      ? '<div class="vwhy">Inne pytania zadań w zakresie: ' + v.question.variants.map(x => esc(x.text) + " (" + x.tasks + ")").join("; ") + "</div>" : "") +
+    '<div class="vlabel">' + (a.pick ? (a.provisional ? "Wstępna odpowiedź" : "Odpowiedź") : "Odpowiedź") + "</div>" +
+    '<div class="vpick">' + esc(a.pick ? short(a.pick) : "brak") + "</div>" +
+    '<div class="vprice">' + esc((ans || "").replace(/^(Wstępna odpowiedź|Odpowiedź):\s*/, "")) + "</div>" +
+    (rest.length ? '<ul class="vlist">' + rest.map(t => "<li>" + esc(t) + "</li>").join("") + "</ul>" : "") +
+    (gating.length ? '<ul class="vcav">' + gating.map(w => "<li>" + esc(w) + "</li>").join("") + "</ul>" : "") +
+    (notes.length ? '<ul class="vnote">' + notes.map(w => "<li>" + esc(w) + "</li>").join("") + "</ul>" : "") +
+    "</div></section>";
+}
+
+// PORAŻKI — kategoria z bramki (sędzia poniżej progu / czerwony wymóg przy
+// dobrej ocenie / oba), powód z własnego logu guarda, obok ocena sędziego.
+const FAIL_LABEL = { substance: "praca poniżej progu", requirement: "oblany wymóg", both: "wymóg i praca", other: "nieprzypisane" };
+function failuresHtml(f, threshold) {
+  if (!f || (!(f.list || []).length && !(f.excluded || []).length)) return "";
+  const cat = ["substance", "requirement", "both", "other"].filter(k => f.by_model.some(m => m[k] > 0));
+  const ex = ["infra", "quota", "stopped"].filter(k => f.by_model.some(m => m.excluded[k] > 0));
+  return '<section class="task"><h2>Porażki — dlaczego próby nie zaliczyły</h2>' +
+    '<p class="era-meta">Próba nie zalicza, gdy sędzia jest poniżej progu (' + fmt.score(threshold) + ') albo gdy czerwony jest guard z wagą. ' +
+    '„Oblany wymóg" to dobra praca, która nie spełniła stwierdzonego wymogu — inna lekcja niż słaba praca. Próby wykluczone (awarie, limit, zatrzymanie) są osobno i nie liczą się do skuteczności.</p>' +
+    '<div class="card"><table><thead><tr><th>Model</th>' +
+    cat.map(k => '<th class="num" ' + tipAttr(f.categories[k]) + ">" + esc(FAIL_LABEL[k]) + ' <span class="q">?</span></th>').join("") +
+    ex.map(k => '<th class="num">wykluczone: ' + esc(k) + "</th>").join("") +
+    "</tr></thead><tbody>" +
+    f.by_model.map(m => '<tr><td class="model"><span class="swatch" style="background:' + colorOf(m.model) + '"></span>' + esc(short(m.model)) + "</td>" +
+      cat.map(k => '<td class="num' + (m[k] ? " fail" : " muted") + '">' + m[k] + "</td>").join("") +
+      ex.map(k => '<td class="num muted">' + m.excluded[k] + "</td>").join("") + "</tr>").join("") +
+    "</tbody></table>" +
+    ((f.list || []).length ? '<ul class="qlist">' + f.list.map(x => "<li><b>" + esc(short(x.model)) + "</b> · " + esc(x.task) + " · próba " + x.trial +
+      ' · <span class="tag ' + x.category + '">' + esc(FAIL_LABEL[x.category] || x.category) + "</span> · sędzia " + (x.judge == null ? "—" : fmt.score(x.judge)) +
+      (x.reason ? "<br>" + esc(x.reason) : "") + "</li>").join("") + "</ul>" : "") +
+    "</div></section>";
+}
+
+// LISTA KONTROLNA — punkty zadeklarowane w rubryce × próby. Kolor komórki:
+// trafienie / częściowo / brak; kolumna "trafienia" per model pokazuje, czy
+// model pudłuje ten sam punkt konsekwentnie, czy losowo.
+const CL_MARK = { hit: "●", partial: "◐", miss: "○" };
+function checklistHtml(cl) {
+  if (!cl || !cl.items || !cl.items.length) return "";
+  const byModel = [...new Set(cl.attempts.map(a => a.model))].sort();
+  const cols = byModel.flatMap(m => cl.attempts.filter(a => a.model === m));
+  const rate = (m, id) => { const r = cl.models.find(x => x.model === m); const v = r && r.hit_rate[id]; return v == null ? "—" : Math.round(v * 100) + "%"; };
+  const missed = new Set(cl.consistent_misses.map(c => c.model + "\0" + c.id));
+  return '<div class="card crit checklist"><h3>Lista kontrolna rubryki — punkt po punkcie</h3>' +
+    '<p class="crit-rule">Sędzia raportuje każdy zadeklarowany punkt osobno: ● trafiony, ◐ częściowo, ○ brak. Lista nie zmienia oceny — pokazuje, czego model nie znajduje i czy to ten sam punkt w każdej próbie.</p>' +
+    "<table><thead><tr><th>Punkt</th>" +
+    byModel.map(m => '<th class="grp" colspan="' + (cl.attempts.filter(a => a.model === m).length + 1) + '"><span class="swatch" style="background:' + colorOf(m) + '"></span>' + esc(short(m)) + "</th>").join("") +
+    "</tr><tr><th></th>" + byModel.map(m => cl.attempts.filter(a => a.model === m).map(a => '<th class="num">#' + a.trial + (a.passed ? "" : " ✗") + "</th>").join("") + '<th class="num">trafienia</th>').join("") +
+    "</tr></thead><tbody>" +
+    cl.items.map(it => "<tr><td " + tipAttr(it.label) + "><b>" + esc(it.id) + '</b> <span class="cl-label">' + esc(it.label) + "</span></td>" +
+      byModel.map(m => cols.filter(a => a.model === m).map(a => { const st = a.items[it.id]; return '<td class="num cl ' + (st || "none") + '">' + (st ? CL_MARK[st] : "·") + "</td>"; }).join("") +
+        '<td class="num' + (missed.has(m + "\0" + it.id) ? " fail" : "") + '">' + rate(m, it.id) + "</td>").join("") + "</tr>").join("") +
+    "</tbody></table>" +
+    (cl.universal_misses.length ? '<p class="note">Punkty pudłowane przez wszystkie modele: ' + cl.universal_misses.map(esc).join(", ") + " — sprawdź, czy zadanie je w ogóle umożliwia (rubryka, prompt).</p>" : "") +
+    (cl.unscored_attempts ? '<p class="note">' + cl.unscored_attempts + " prób bez listy w werdykcie (ocenione przed jej deklaracją — re-ocena je uzupełni).</p>" : "") +
+    "</div>";
 }
 
 function eraMeta(stamps, runs) {
@@ -560,6 +640,7 @@ function eraHtml(era, threshold, taskName) {
     (taskName ? verdictHtml(rows, taskName) : "") +
     '<div class="card">' + tableHtml(rows, threshold) + "</div>" +
     (era.evaluation ? criteriaHtml(era.evaluation, rows) : "") +
+    (era.checklist ? checklistHtml(era.checklist) : "") +
     '<div class="charts"><div class="card"><h3>Niezawodność vs koszt (najświeższy wynik per model)</h3>' + scatterSvg(rows) + "</div>";
   if (era.runs.length >= 2) {
     html += '<div class="card"><h3>Trend median między runami</h3>' + trendSvg(era.runs, threshold) +
@@ -632,6 +713,7 @@ function render() {
   const app = document.getElementById("app");
   const lastRun = DATA.runs[DATA.runs.length - 1];
   let html = mastheadHtml() +
+    decisionHtml(DATA.verdict, DATA.health) +
     howToRead() +
     '<div class="tiles">' +
     '<div class="tile"><div class="v">' + DATA.runs.length + '</div><div class="l">runów benchmarku</div></div>' +
@@ -640,7 +722,7 @@ function render() {
     (lastRun ? '<div class="tile"><div class="v">' + fmt.cost(lastRun.total_cost_usd) + '</div><div class="l">koszt prób ostatniego runu' +
       (lastRun.total_paid_usd === undefined ? "" : " · płatne " + (lastRun.total_paid_usd === null ? "?" : fmt.cost(lastRun.total_paid_usd))) +
       '</div></div>' : "") +
-    "</div>" + overallHtml() + qualityHtml(DATA.quality);
+    "</div>" + overallHtml() + qualityHtml(DATA.quality) + failuresHtml(DATA.failures, DATA.pass_threshold);
   for (const task of DATA.tasks) {
     const current = task.eras.find(e => e.current);
     const history = task.eras.filter(e => !e.current);

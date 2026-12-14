@@ -35,6 +35,13 @@ export interface JudgeVerdict extends JudgeCallMeta {
   parsed: unknown | null;
   invalid_reason?: string;
   /**
+   * Lista kontrolna (tylko gdy rubryka deklaruje `checklist`): per punkt
+   * hit / partial / miss, null = niezaraportowany. Addytywne pole judge.json.
+   */
+  checklist?: ChecklistVerdict;
+  /** Co w liście kontrolnej werdyktu było niekompletne (score bez zmian). */
+  checklist_problem?: string;
+  /**
    * Pierwsze podejście, gdy werdykt pochodzi z retry po niepoprawnym
    * JSON-ie — audyt nie cierpi, obie odpowiedzi zostają w judge.json.
    */
@@ -65,21 +72,89 @@ export interface ParsedRubric {
   version: string | null;
   /** Treść rubryki bez frontmattera — to widzi sędzia. */
   body: string;
+  /**
+   * Zadeklarowane fasety jakości (`facets`: lista nazw kryteriów z `weights`)
+   * — które kryteria bench-analysis porównuje ponad zadaniami jako jakość.
+   * null = brak deklaracji (analiza bierze domyślny zestaw kodowy). Nie
+   * wpływa na ocenę: sędzia frontmattera nie widzi.
+   */
+  facets: string[] | null;
+  /**
+   * Zadeklarowana lista kontrolna (`checklist`: [{ id, label }]) — punkty,
+   * które sędzia raportuje osobno jako hit / partial / miss. null = brak.
+   * Lista nie wchodzi do total; zmienia prompt sędziego (sekcja listy),
+   * więc jej dodanie to nowa wersja rubryki i re-ocena zachowanych prób.
+   */
+  checklist: ChecklistItem[] | null;
   /** Ustawione, gdy frontmatter istnieje, ale nie daje poprawnych wag. */
   problem?: string;
+}
+
+export interface ChecklistItem {
+  id: string;
+  label: string;
+}
+
+/** Status punktu listy kontrolnej w werdykcie sędziego. */
+export type ChecklistStatus = "hit" | "partial" | "miss";
+export const CHECKLIST_STATUSES: readonly ChecklistStatus[] = ["hit", "partial", "miss"];
+
+/**
+ * Lista kontrolna z werdyktu, znormalizowana do zadeklarowanych punktów:
+ * `status` null = sędzia nie zaraportował punktu (albo podał nieznany status).
+ */
+export type ChecklistVerdict = Record<string, { status: ChecklistStatus | null; note: string | null }>;
+
+const CHECKLIST_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$/;
+
+/** `facets` i `checklist` z frontmattera; problem = opis błędu deklaracji. */
+function parseDeclarations(
+  front: Record<string, unknown> | null,
+  weights: Record<string, number>,
+): { facets: string[] | null; checklist: ChecklistItem[] | null; problem?: string } {
+  let facets: string[] | null = null;
+  const rawFacets = front?.["facets"];
+  if (rawFacets !== undefined) {
+    if (!Array.isArray(rawFacets) || rawFacets.length === 0 || !rawFacets.every((f) => typeof f === "string" && f.length > 0)) {
+      return { facets: null, checklist: null, problem: "`facets` musi być niepustą listą nazw kryteriów" };
+    }
+    const unknown = rawFacets.filter((f) => !(f in weights));
+    if (unknown.length) return { facets: null, checklist: null, problem: `\`facets\` wskazuje kryteria spoza \`weights\`: ${unknown.join(", ")}` };
+    if (new Set(rawFacets).size !== rawFacets.length) return { facets: null, checklist: null, problem: "`facets` powtarza kryterium" };
+    facets = rawFacets as string[];
+  }
+  let checklist: ChecklistItem[] | null = null;
+  const rawList = front?.["checklist"];
+  if (rawList !== undefined) {
+    if (!Array.isArray(rawList) || rawList.length === 0 || rawList.length > 60) {
+      return { facets, checklist: null, problem: "`checklist` musi być listą 1–60 punktów { id, label }" };
+    }
+    const seen = new Set<string>();
+    checklist = [];
+    for (const item of rawList) {
+      const id = typeof item?.id === "string" || typeof item?.id === "number" ? String(item.id) : "";
+      const label = typeof item?.label === "string" ? item.label.trim() : "";
+      if (!CHECKLIST_ID.test(id)) return { facets, checklist: null, problem: `punkt \`checklist\` z niepoprawnym id ${JSON.stringify(item?.id)} (litery, cyfry, _ . -; do 40 znaków)` };
+      if (!label) return { facets, checklist: null, problem: `punkt \`checklist\` ${id} bez \`label\`` };
+      if (seen.has(id)) return { facets, checklist: null, problem: `\`checklist\` powtarza id ${id}` };
+      seen.add(id);
+      checklist.push({ id, label });
+    }
+  }
+  return { facets, checklist };
 }
 
 /** Frontmatter YAML (---) na początku pliku rubryki: `weights` jako mapa
  *  kryterium → dodatnia liczba, opcjonalne `version` (string/liczba). */
 export function parseRubric(text: string): ParsedRubric {
   const match = text.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
-  if (!match) return { weights: null, version: null, body: text };
+  if (!match) return { weights: null, version: null, body: text, facets: null, checklist: null };
   const body = text.slice(match[0].length);
   let front: unknown;
   try {
     front = parseYaml(match[1] ?? "");
   } catch (err) {
-    return { weights: null, version: null, body, problem: `frontmatter nie parsuje się jako YAML: ${err}` };
+    return { weights: null, version: null, body, facets: null, checklist: null, problem: `frontmatter nie parsuje się jako YAML: ${err}` };
   }
   const frontObj = front as Record<string, unknown> | null;
   const rawVersion = frontObj?.["version"];
@@ -91,19 +166,45 @@ export function parseRubric(text: string): ParsedRubric {
         : null;
   const weights = frontObj?.["weights"];
   if (!weights || typeof weights !== "object" || Array.isArray(weights)) {
-    return { weights: null, version, body, problem: "frontmatter bez mapy `weights` (kryterium → waga)" };
+    return { weights: null, version, body, facets: null, checklist: null, problem: "frontmatter bez mapy `weights` (kryterium → waga)" };
   }
   const entries = Object.entries(weights as Record<string, unknown>);
-  if (entries.length === 0) return { weights: null, version, body, problem: "`weights` we frontmatterze jest puste" };
+  if (entries.length === 0) return { weights: null, version, body, facets: null, checklist: null, problem: "`weights` we frontmatterze jest puste" };
   for (const [name, value] of entries) {
     if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
-      return { weights: null, version, body, problem: `waga "${name}" musi być dodatnią liczbą (jest: ${JSON.stringify(value)})` };
+      return { weights: null, version, body, facets: null, checklist: null, problem: `waga "${name}" musi być dodatnią liczbą (jest: ${JSON.stringify(value)})` };
     }
   }
-  return { weights: weights as Record<string, number>, version, body };
+  const declared = parseDeclarations(frontObj, weights as Record<string, number>);
+  return {
+    weights: weights as Record<string, number>,
+    version,
+    body,
+    facets: declared.facets,
+    checklist: declared.checklist,
+    ...(declared.problem ? { problem: declared.problem } : {}),
+  };
 }
 
-export function buildJudgePrompt(taskPrompt: string, patchDiff: string, rubric: string): string {
+/**
+ * Sekcja listy kontrolnej dopisywana przez runner za rubryką — tylko gdy
+ * rubryka deklaruje `checklist`. Rubryka bez listy dostaje prompt bajt
+ * w bajt jak dotąd (ta sama era, ten sam werdykt).
+ */
+export function checklistPromptSection(checklist: ChecklistItem[]): string {
+  return [
+    "## Lista kontrolna (raportuj każdy punkt)",
+    "Poza kryteriami dodaj do JSON-a obiekt `checklist`: dla KAŻDEGO punktu",
+    "poniżej `\"<id>\": { \"status\": \"hit\" | \"partial\" | \"miss\", \"note\": \"…\" }`.",
+    "hit = punkt spełniony w całości, partial = częściowo, miss = brak albo błędnie.",
+    "`note` to jedno zdanie ≤ 120 znaków, bez cudzysłowów i nowych linii.",
+    "Lista nie zmienia skali kryteriów — oceniaj je wyłącznie wg rubryki.",
+    "",
+    ...checklist.map((item) => `- ${item.id}: ${item.label}`),
+  ].join("\n");
+}
+
+export function buildJudgePrompt(taskPrompt: string, patchDiff: string, rubric: string, checklist: ChecklistItem[] | null = null): string {
   return [
     "Jesteś sędzią benchmarku agentów AI. Oceń poniższy diff wykonany przez",
     "agenta względem treści zadania, ściśle według rubryki. Odpowiedz",
@@ -113,6 +214,7 @@ export function buildJudgePrompt(taskPrompt: string, patchDiff: string, rubric: 
     "## Rubryka",
     rubric,
     "",
+    ...(checklist?.length ? [checklistPromptSection(checklist), ""] : []),
     "## Zadanie (prompt.md — jedyne wejście, które widział agent)",
     taskPrompt,
     "",
@@ -224,8 +326,39 @@ function computeWeightedTotal(parsed: unknown, weights: Record<string, number>, 
 
 type ParsedVerdict = Omit<JudgeVerdict, keyof JudgeCallMeta>;
 
+/**
+ * Lista kontrolna z werdyktu, przycięta do zadeklarowanych punktów.
+ * Brakujący punkt / nieznany status = `status: null` i problem w
+ * `checklist_problem` — NIGDY nie unieważnia werdyktu ani nie zmienia
+ * score: lista jest obserwacją, nie składową oceny.
+ */
+export function normalizeChecklist(parsed: unknown, checklist: ChecklistItem[]): { checklist: ChecklistVerdict; problem?: string } {
+  const raw = (parsed as Record<string, unknown> | null)?.["checklist"];
+  const source = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const out: ChecklistVerdict = {};
+  const missing: string[] = [];
+  for (const item of checklist) {
+    const entry = source[item.id];
+    const value = typeof entry === "string" ? entry : (entry as Record<string, unknown> | undefined)?.["status"];
+    const status = typeof value === "string" && (CHECKLIST_STATUSES as readonly string[]).includes(value.toLowerCase())
+      ? (value.toLowerCase() as ChecklistStatus) : null;
+    const note = (entry as Record<string, unknown> | undefined)?.["note"];
+    out[item.id] = { status, note: typeof note === "string" ? note : null };
+    if (status === null) missing.push(item.id);
+  }
+  if (!raw) return { checklist: out, problem: "werdykt bez obiektu checklist" };
+  return missing.length ? { checklist: out, problem: `checklist bez statusu: ${missing.join(", ")}` } : { checklist: out };
+}
+
 /** Wyciąga JSON z odpowiedzi (goły lub w płocie ```json) i liczy score. */
-export function parseVerdict(raw: string, weights: Record<string, number> | null): ParsedVerdict {
+export function parseVerdict(raw: string, weights: Record<string, number> | null, checklist: ChecklistItem[] | null = null): ParsedVerdict {
+  const verdict = parseVerdictScore(raw, weights);
+  if (!checklist?.length || verdict.parsed === null) return verdict;
+  const list = normalizeChecklist(verdict.parsed, checklist);
+  return { ...verdict, checklist: list.checklist, ...(list.problem ? { checklist_problem: list.problem } : {}) };
+}
+
+function parseVerdictScore(raw: string, weights: Record<string, number> | null): ParsedVerdict {
   const fenced = raw.match(/```(?:json)?\s*\n([\s\S]*?)```/);
   const candidate = (fenced?.[1] ?? raw).trim();
   const start = candidate.indexOf("{");
@@ -260,9 +393,9 @@ export async function judgeTrial(
   const provider = judgeModel.slice(0, slash);
   const model = judgeModel.slice(slash + 1);
   const maxTokens = options.maxTokens ?? JUDGE_MAX_TOKENS_DEFAULT;
-  const { weights, body, problem } = parseRubric(rubric);
+  const { weights, body, problem, checklist } = parseRubric(rubric);
   if (problem) throw new Error(`rubryka: ${problem}`);
-  const prompt = buildJudgePrompt(taskPrompt, patchDiff, body);
+  const prompt = buildJudgePrompt(taskPrompt, patchDiff, body, checklist);
 
   const call = async (): Promise<RawCall> => {
     if (options.subscription) return callSubscriptionJudge(options.subscription.root, options.subscription.engine ?? null, judgeModel, prompt);
@@ -272,7 +405,7 @@ export async function judgeTrial(
   };
 
   const first = await call();
-  const firstVerdict = parseVerdict(first.text, weights);
+  const firstVerdict = parseVerdict(first.text, weights, checklist);
   if (!firstVerdict.invalid_reason) {
     return { ...firstVerdict, finish_reason: first.finish_reason, usage: first.usage };
   }
@@ -280,7 +413,7 @@ export async function judgeTrial(
   // Retry 1× przy niepoprawnym JSON-ie: zerowanie werdyktu za jednorazowy
   // poślizg formatu (albo ucięcie na limicie) karałoby model za narzędzie.
   const second = await call();
-  const secondVerdict = parseVerdict(second.text, weights);
+  const secondVerdict = parseVerdict(second.text, weights, checklist);
   return {
     ...secondVerdict,
     finish_reason: second.finish_reason,

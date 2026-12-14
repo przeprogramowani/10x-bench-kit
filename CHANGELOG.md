@@ -6,6 +6,59 @@ porównywalności wyników — dashboard nie miesza wyników sprzed i po takim
 release. Zmiany łamiące schemat `task.yaml` lub `bench.config.yaml` zawsze
 są `[scoring-breaking]` i wymagają noty migracyjnej.
 
+## 0.47.0 — 2026-12-14
+
+**bench-analysis zaczyna od pytania i renderuje to, co zadeklarowano.**
+Neutralny — bramka zaliczenia, wersja scoringu, prompt sędziego i stemple
+ery bez zmian dla istniejących rubryk; zachowane próby i wyniki pozostają
+świeże. Analiza nie zna rodzajów zadań: wszystko, czego potrzebuje widok,
+deklaruje rubryka albo backlog, a zadanie bez deklaracji wygląda jak dotąd
+(test zgodności wstecz porównuje wyjście z zamrożonym 0.46.2).
+
+- **Werdykt od pytania.** JSON i strona zaczynają się od `verdict`:
+  pytanie (pole `Decision` z `tasks/backlog.md` zadań w zakresie albo
+  `--question`), wstępna odpowiedź z osi skuteczność → jakość → cena,
+  porównania wybranego modelu z rywalami, pewność z powodami i „co by to
+  obaliło”: ile wspólnych zadań rozstrzyga obserwowaną różnicę oraz
+  komórka najbliższa zmiany (próba, której ocena leży najbliżej progu, w
+  szumie sędziego albo z czerwonym wymogiem). Narracja (`verdict.narrative`)
+  składa się wyłącznie z policzonych pól.
+- **Fasety jakości z deklaracji.** Rubryka może zadeklarować `facets`
+  (kryteria porównywane ponad zadaniami). Bez deklaracji fasetami jest
+  blok jakości kodu (`scope-discipline`, `convention-fit`, `diff-economy`,
+  `tests-for-change`), jak dotąd. Metryki kodu (rozmiar wobec referencji,
+  linie testów, pliki poza referencją) liczą się tylko dla zadań z
+  referencyjną zmianą kodu. Decyduje o tym opcjonalne pole backlogu
+  `Reference kind` (domyślnie `code`). Gdzie indziej mają `null` i są
+  ukryte, nie zerowe.
+- **Lista kontrolna rubryki** (`checklist`: `[{id, label}]`). Sędzia
+  raportuje każdy punkt jako `hit` / `partial` / `miss`: runner dopisuje
+  sekcję listy do promptu, a `judge.json` dostaje addytywne pole `checklist`
+  (i `checklist_problem`). Lista nie wchodzi do score. bench-analysis
+  rysuje heatmapę punkty × próby i liczy trafienia per model oraz punkty
+  pudłowane przez model w każdej próbie. **Migracja:** dodanie `facets`
+  albo `checklist` to zmiana rubryki. Wymaga bumpu `version` i re-oceny
+  zachowanych prób (`bench evaluate`, bez nowych prób), co otwiera nową erę
+  dla zadań tej rubryki. To decyzja instancji. Rubryki bez tych kluczy
+  działają bez zmian.
+- **Taksonomia porażek** (`failures`): `substance` (sędzia poniżej progu),
+  `requirement` (czerwony guard z wagą przy sędzi ≥ progu), `both`,
+  `other`. Próby wykluczone (`infra` / `quota` / `stopped`) liczone są
+  osobno. Powód to własna linia guarda `[bench] FAIL <check>: …` z
+  `checks.json` albo najniższe kryterium sędziego, obok oceny sędziego.
+  Guard `-pr` opisuje się komentarzem nagłówka swojego `check.yaml`.
+- **Ostrzeżenia wg wpływu.** `attempt.json` dostaje addytywne pole
+  `toolchain` (deklaracje `*_VERSION` obrazu bazowego i hash
+  `environment/`). Inny toolchain to `material`: blokuje werdykt. Ten sam
+  toolchain w przebudowanym obrazie to notka (`health.notes`). Próby sprzed
+  0.47.0 bez zapisu przy różnych obrazach to `unverified`: blokuje, z jasnym
+  opisem, do czasu potwierdzenia operatora flagą `--environment-verified`.
+  `health.items` porządkuje wszystkie pozycje od największego wpływu.
+- Rubryka: `bench validate` odrzuca `facets` spoza `weights` i błędne
+  punkty `checklist`. RUBRIC_AUTHORING.md opisuje deklaracje z trzema
+  przykładami (bugfix, research, code review), a BUILD.md i
+  BACKLOG_TEMPLATE.md mówią, kiedy je stosować.
+
 ## 0.46.2 — 2026-12-14
 
 **Wyczerpany limit subskrypcji Antigravity to przerwanie quota, nie awaria

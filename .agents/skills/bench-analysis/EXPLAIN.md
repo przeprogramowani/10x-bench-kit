@@ -10,6 +10,16 @@ wrong thing), *infrastructure fault* (container, timeout, adapter,
 secrets). A diagnosis ends with a comment or an issue delegating the
 fix — never with changing the results.
 
+**Start from the failure category.** `summarize.mjs` already sorts
+every non-passing attempt (`failures.list`): `substance` (the judge
+alone is below the threshold — read the lowest criterion and its
+justification), `requirement` (a weighted guard is red while the judge
+passed — the reason is the guard's own `[bench] FAIL <check>: …` line,
+so start from `checks.json` and the guard, a likely task fault when it
+recurs across models), `both`, and excluded attempts (infra / quota /
+stopped — infrastructure, never a model fault). The category picks the
+first link of the chain; it does not replace the diagnosis.
+
 ## Hard rules
 
 1. **You never change the scoring.** No edits to `result.json`, the

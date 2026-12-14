@@ -135,9 +135,10 @@ test("analytics: parser backlogu zgodny z runnerem (pierwsze wystąpienie, konty
     "## a\n- **Class**: feature\n- **Class**: anchor\n- **Human time**: ~45-60 min (estimated)\n\n" +
       "## b\n- **Class**:\n  bugfix — scoped\n\n## c\n- **Time limit**: 30 min\n",
   );
-  assert.deepEqual(meta.get("a"), { class: "feature", reference: null });
-  assert.deepEqual(meta.get("b"), { class: "bugfix", reference: null });
-  assert.deepEqual(meta.get("c"), { class: null, reference: null });
+  const none = { decision: null, reference_kind: null };
+  assert.deepEqual(meta.get("a"), { class: "feature", reference: null, ...none });
+  assert.deepEqual(meta.get("b"), { class: "bugfix", reference: null, ...none });
+  assert.deepEqual(meta.get("c"), { class: null, reference: null, ...none });
   // Reference: SHA zmergowanej zmiany — bench-analysis porównuje z nią rozmiar diffu prób.
   const withRef = parseBacklogMeta("## d\n- **Class**: bugfix\n- **Reference**: 1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b (PR #12)\n");
   assert.equal(withRef.get("d").reference, "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b");
@@ -1869,4 +1870,375 @@ exit 0
     { BENCH_EXPECTED_MODEL: JSON.stringify({ model: "agy", identity: meta.identity }) });
   assert.equal(supervised.status, 0, supervised.stdout + supervised.stderr);
   assert.equal(JSON.parse(readFileSync(join(cell, "trial-1", "attempt.json"), "utf8")).quota.account, "antigravity");
+});
+
+// ---------------------------------------------------------------------------
+// 0.47.0 — werdykt od pytania, fasety i lista kontrolna z deklaracji,
+// taksonomia porażek, ostrzeżenia środowiska wg wpływu. Fixture'y dwóch
+// rodzajów pracy: zadanie kodowe (domyślne fasety, metryki wobec referencji)
+// i nie-kodowe (zadeklarowane fasety, lista kontrolna, bez metryk kodu).
+// ---------------------------------------------------------------------------
+
+const ANALYSIS = join(ROOT, ".agents", "skills", "bench-analysis", "summarize.mjs");
+const BASELINE = join(ROOT, ".github", "tests", "fixtures", "analysis-baseline-0.46.2", "summarize.mjs");
+const summarizeJson = (script, root, ...args) =>
+  JSON.parse(execFileSync(process.execPath, [script, "--root", root, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
+
+const STAMPS = (task, rubric) => ({
+  template_version: "0.47.0", scoring_version: "3", task_hash: (task.length.toString(16) + "a".repeat(64)).slice(0, 64),
+  judge_model: "openrouter/judge/model", rubric_version: `${rubric}@1`, judge_mode: "api", pass_threshold: 0.7,
+});
+const QUALITY4 = { "scope-discipline": 0.1, "convention-fit": 0.1, "diff-economy": 0.1, "tests-for-change": 0.1 };
+
+/**
+ * Instancja-atrapa do bench-analysis. `tasks`: [{ name, class, decision,
+ * referenceKind, weights (rubryki), facets, checklist, guardComment,
+ * code: true (klon .repos z referencyjnym commitem), trials: [{ model,
+ * trial, passed, judge, criteria, guard (0|1), log, checklist, env,
+ * toolchain, patch }] }]. Bez runnera (era z heurystyki stempli), z
+ * szablonem strony (dla --html).
+ */
+function analysisInstance(tasks, { template = true } = {}) {
+  const root = tempDir("bench-analysis-");
+  writeFileSync(join(root, "bench.config.yaml"), "judge:\n  model: openrouter/judge/model\n  mode: api\ndefaults:\n  pass_threshold: 0.7\n");
+  if (template) {
+    const dst = join(root, ".bench-kit", "runner", "assets", "leaderboard");
+    mkdirSync(dst, { recursive: true });
+    for (const f of ["template.html", "style.css", "app.js"]) writeFileSync(join(dst, f), readFileSync(join(ROOT, ".bench-kit", "runner", "assets", "leaderboard", f)));
+  }
+  let backlog = "# Task order backlog\n\n";
+  for (const t of tasks) {
+    let refSha = null;
+    if (t.code) {
+      const repo = join(root, ".repos", "app");
+      if (!existsSync(repo)) {
+        mkdirSync(repo, { recursive: true });
+        execFileSync("git", ["init", "-q", repo]);
+        writeFileSync(join(repo, "README.md"), "app\n");
+        execFileSync("git", ["-C", repo, "add", "-A"]);
+        execFileSync("git", ["-C", repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init"]);
+      }
+      mkdirSync(join(repo, "src"), { recursive: true });
+      mkdirSync(join(repo, "tests"), { recursive: true });
+      writeFileSync(join(repo, "src", `${t.name}.js`), Array.from({ length: 10 }, (_, i) => `export const v${i} = ${i};`).join("\n") + "\n");
+      writeFileSync(join(repo, "tests", `${t.name}.test.js`), "test('x', () => {});\n");
+      execFileSync("git", ["-C", repo, "add", "-A"]);
+      execFileSync("git", ["-C", repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", t.name]);
+      refSha = execFileSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+    }
+    backlog += `## ${t.name}\n\n- **Status**: pending\n- **Class**: ${t.class}\n` +
+      (t.decision ? `- **Decision**: ${t.decision}\n` : "") +
+      (refSha ? `- **Reference**: ${refSha}\n` : `- **Reference**: ${"b".repeat(40)}\n`) +
+      (t.referenceKind ? `- **Reference kind**: ${t.referenceKind}\n` : "") + "\n";
+    const rubric = `${t.name}-rubric`;
+    mkdirSync(join(root, "tasks", t.name), { recursive: true });
+    writeFileSync(join(root, "tasks", t.name, "task.yaml"),
+      `repo: app\ncommit: "${"c".repeat(40)}"\ntimeout_s: 600\nevaluation:\n  - tests/${t.name}-pr\n  - judge/${rubric}\nweights:\n  tests: 0.4\n  judge: 0.6\n`);
+    writeFileSync(join(root, "tasks", t.name, "prompt.md"), "Do the work.\n");
+    mkdirSync(join(root, "evaluation-pool", "tests", `${t.name}-pr`), { recursive: true });
+    writeFileSync(join(root, "evaluation-pool", "tests", `${t.name}-pr`, "check.yaml"),
+      (t.guardComment ? t.guardComment.split("\n").map((l) => `# ${l}`).join("\n") + "\n" : "") + "score: binary\nchecks:\n  - name: verify\n    run: node verify.mjs\n");
+    mkdirSync(join(root, "evaluation-pool", "judge"), { recursive: true });
+    const weights = t.weights;
+    const front = ["---", 'version: "1"', "weights:", ...Object.entries(weights).map(([k, w]) => `  ${k}: ${w}`),
+      ...(t.facets ? [`facets: [${t.facets.join(", ")}]`] : []),
+      ...(t.checklist ? ["checklist:", ...t.checklist.flatMap((c) => [`  - id: ${c.id}`, `    label: "${c.label}"`])] : []), "---"].join("\n");
+    writeFileSync(join(root, "evaluation-pool", "judge", `${rubric}.md`),
+      `${front}\n\n# Rubric\n\n## Criteria\n\n` + Object.keys(weights).map((k, i) => `${i + 1}. **${k}** (weight ${weights[k]}) — Is ${k} right? Anchors.\n`).join("") +
+      "\n```json\n" + JSON.stringify({ criteria: Object.fromEntries(Object.keys(weights).map((k) => [k, { score: 0, justification: "" }])) }) + "\n```\n");
+    for (const tr of t.trials) {
+      const res = join(root, "results", t.name, tr.model, `trial-${tr.trial}`);
+      const att = join(root, "attempts", t.name, tr.model, `trial-${tr.trial}`);
+      mkdirSync(res, { recursive: true });
+      mkdirSync(att, { recursive: true });
+      const guard = tr.guard ?? 1;
+      const total = 0.4 * guard + 0.6 * tr.judge;
+      writeFileSync(join(res, "result.json"), JSON.stringify({
+        task: t.name, model: tr.model, trial: tr.trial, scores: { static: null, tests: guard, e2e: null, judge: tr.judge },
+        total, passed: guard === 1 && tr.judge >= 0.7, cost_usd: tr.cost ?? 0.5, cost_source: "config", duration_s: 60,
+        tokens: { input: 1, output: 1 }, stamps: STAMPS(t.name, rubric),
+      }));
+      const criteria = Object.fromEntries(Object.keys(weights).map((k) => [k, { score: tr.criteria?.[k] ?? tr.judge, justification: `${k} note` }]));
+      writeFileSync(join(res, "judge.json"), JSON.stringify([{
+        ref: `judge/${rubric}`, score: tr.judge, parsed: { criteria },
+        ...(tr.checklist ? { checklist: Object.fromEntries(Object.entries(tr.checklist).map(([id, status]) => [id, { status, note: null }])) } : {}),
+      }]));
+      writeFileSync(join(att, "attempt.json"), JSON.stringify({
+        format: 1, task: t.name, model: tr.model, trial: tr.trial, infra_failure: false, provider_error: false, resource_kill: false,
+        ...(tr.env ? { environment_id: tr.env } : {}), ...(tr.toolchain ? { toolchain: tr.toolchain } : {}), kit_version: tr.kit ?? "0.47.0",
+      }));
+      writeFileSync(join(att, "checks.json"), JSON.stringify({
+        [`tests/${t.name}-pr`]: { score: guard, passed: guard, total: 1, checks: [{ name: "verify", exit: guard ? 0 : 1, log_tail: tr.log ?? "" }] },
+      }));
+      writeFileSync(join(att, "patch.diff"), tr.patch ?? `diff --git a/src/${t.name}.js b/src/${t.name}.js\n--- a/src/${t.name}.js\n+++ b/src/${t.name}.js\n@@\n+export const a = 1;\n+export const b = 2;\n+export const c = 3;\n+export const d = 4;\n+export const e = 5;\n`);
+    }
+  }
+  mkdirSync(join(root, "tasks"), { recursive: true });
+  writeFileSync(join(root, "tasks", "backlog.md"), backlog);
+  return root;
+}
+
+const tc = (node, env = null) => ({ id: `tc-${node}-${env}`, declared: { NODE_VERSION: node }, environment: env });
+const codeTask = (over = {}) => ({
+  name: "fix-rounding", class: "bugfix", code: true,
+  decision: "can bugfixes in app go to model-b instead of model-a?",
+  weights: { correctness: 0.6, ...QUALITY4 },
+  trials: [
+    ...[1, 2, 3].map((n) => ({ model: "model-a", trial: n, judge: 0.9, cost: 1 })),
+    { model: "model-b", trial: 1, judge: 0.86, cost: 0.2 },
+    { model: "model-b", trial: 2, judge: 0.88, cost: 0.2 },
+    { model: "model-b", trial: 3, judge: 0.5, cost: 0.2, criteria: { correctness: 0.2 } },
+  ],
+  ...over,
+});
+const researchTask = (over = {}) => ({
+  name: "research-auth", class: "research", referenceKind: "document",
+  decision: "can bugfixes in app go to model-b instead of model-a?",
+  guardComment: "Research-only task: structural guard of the research document.\nFails on the pin.",
+  weights: { "findings-coverage": 0.5, "findings-correctness": 0.3, evidence: 0.2 },
+  facets: ["findings-correctness", "evidence"],
+  checklist: [{ id: "K1", label: "Auth middleware decides access" }, { id: "K2", label: "Roles live in code" }, { id: "K3", label: "CLI bypasses the app" }],
+  trials: [
+    ...[1, 2, 3].map((n) => ({ model: "model-a", trial: n, judge: 0.92, checklist: { K1: "hit", K2: "hit", K3: n === 3 ? "partial" : "hit" } })),
+    { model: "model-b", trial: 1, judge: 0.8, checklist: { K1: "hit", K2: "partial", K3: "miss" } },
+    { model: "model-b", trial: 2, judge: 0.95, guard: 0, checklist: { K1: "hit", K2: "hit", K3: "miss" },
+      log: "[bench] anchors: 3/10 resolve\n[bench] FAIL anchors: only 3/10 anchors resolve (< 75%); e.g. src/auth.ts:9 (no such file)\n" },
+    { model: "model-b", trial: 3, judge: 0.85, checklist: { K1: "hit", K2: "hit", K3: "miss" } },
+  ],
+  ...over,
+});
+
+test("judge: rubryka deklaruje fasety i listę kontrolną; prompt bez listy bajt w bajt jak dotąd; lista nie zmienia oceny", async () => {
+  const { parseRubric, buildJudgePrompt, parseVerdict } = await lib("judge.ts");
+  const base = "---\nversion: \"2\"\nweights:\n  a: 0.6\n  b: 0.4\n";
+  const plain = parseRubric(base + "---\nbody");
+  assert.equal(plain.facets, null);
+  assert.equal(plain.checklist, null);
+  const rich = parseRubric(base + "facets: [b]\nchecklist:\n  - id: K1\n    label: First finding\n  - { id: K2, label: Second }\n---\nbody");
+  assert.equal(rich.problem, undefined);
+  assert.deepEqual(rich.facets, ["b"]);
+  assert.deepEqual(rich.checklist, [{ id: "K1", label: "First finding" }, { id: "K2", label: "Second" }]);
+  assert.match(parseRubric(base + "facets: [c]\n---\n").problem, /spoza `weights`: c/);
+  assert.match(parseRubric(base + "checklist:\n  - id: K1\n    label: x\n  - id: K1\n    label: y\n---\n").problem, /powtarza id K1/);
+  assert.match(parseRubric(base + "checklist:\n  - id: K1\n---\n").problem, /bez `label`/);
+  // Bez listy: prompt identyczny z wywołaniem sprzed 0.47.0 (3 argumenty).
+  assert.equal(buildJudgePrompt("P", "D", "R", null), buildJudgePrompt("P", "D", "R"));
+  assert.doesNotMatch(buildJudgePrompt("P", "D", "R"), /Lista kontrolna/);
+  const withList = buildJudgePrompt("P", "D", "R", rich.checklist);
+  assert.match(withList, /## Lista kontrolna/);
+  assert.match(withList, /- K1: First finding\n- K2: Second/);
+  // Werdykt: lista znormalizowana do deklaracji, score bez zmian; brak listy = problem, nie zero.
+  const raw = JSON.stringify({ criteria: { a: { score: 1 }, b: { score: 0.5 } }, checklist: { K1: { status: "HIT", note: "ok" }, K9: { status: "hit" } } });
+  const v = parseVerdict(raw, { a: 0.6, b: 0.4 }, rich.checklist);
+  assert.equal(v.score, parseVerdict(raw, { a: 0.6, b: 0.4 }).score);
+  assert.deepEqual(v.checklist, { K1: { status: "hit", note: "ok" }, K2: { status: null, note: null } });
+  assert.match(v.checklist_problem, /K2/);
+  const bare = parseVerdict(JSON.stringify({ criteria: { a: { score: 1 }, b: { score: 1 } } }), { a: 0.6, b: 0.4 }, rich.checklist);
+  assert.equal(bare.score, 1);
+  assert.equal(bare.invalid_reason, undefined);
+  assert.match(bare.checklist_problem, /bez obiektu checklist/);
+  assert.equal(parseVerdict(raw, { a: 0.6, b: 0.4 }).checklist, undefined);
+});
+
+test("bench-analysis: odczyt deklaracji rubryki bez yaml zgodny z runnerem", async () => {
+  const { rubricDeclarations } = await skill("bench-analysis/analytics.mjs");
+  const { parseRubric } = await lib("judge.ts");
+  for (const front of [
+    'version: "1"\nweights:\n  a: 0.5\n  b: 0.5\nfacets: [a, b]\nchecklist:\n  - id: K1\n    label: "Rank model lives in code: three ranks"\n  - id: 2\n    label: plain label # comment\n',
+    'version: "1"\nweights:\n  a: 1\nfacets:\n  - a\nchecklist:\n  - { id: A-1, label: "with, comma" }\n  - { id: A-2, label: two }\n',
+    'version: "1"\nweights:\n  a: 1\n',
+  ]) {
+    const mine = rubricDeclarations(front);
+    const runner = parseRubric(`---\n${front}---\nbody`);
+    assert.equal(runner.problem, undefined, front);
+    assert.deepEqual(mine, { facets: runner.facets, checklist: runner.checklist }, front);
+  }
+});
+
+test("runner: odcisk toolchainu — ten sam toolchain w przebudowanym obrazie ma ten sam id", async () => {
+  const { toolchainFingerprint } = await lib("environment.ts");
+  const a = toolchainFingerprint(["PATH=/usr/bin", "NODE_VERSION=26.1.0", "YARN_VERSION=1.22.22", "XDG_DATA_HOME=/bench"], "bench-env:abc123def456-0011aa");
+  const b = toolchainFingerprint(["YARN_VERSION=1.22.22", "NODE_VERSION=26.1.0", "PATH=/x"], "bench-env:abc123def456-99ffee");
+  assert.equal(a.id, b.id, "przebudowa kitu (inny hash kitu, te same deklaracje) = ten sam toolchain");
+  assert.deepEqual(a.declared, { NODE_VERSION: "26.1.0", YARN_VERSION: "1.22.22" });
+  assert.equal(a.environment, "abc123def456");
+  assert.notEqual(a.id, toolchainFingerprint(["NODE_VERSION=22.14.0", "YARN_VERSION=1.22.22"], "bench-env:abc123def456-0011aa").id);
+  assert.notEqual(a.id, toolchainFingerprint(["NODE_VERSION=26.1.0", "YARN_VERSION=1.22.22"], "bench-env:000000000000-0011aa").id);
+  assert.equal(toolchainFingerprint(["NODE_VERSION=26.1.0"], "bench-base:0011aa").environment, null);
+});
+
+test("bench-analysis: taksonomia porażek, powód z logu guarda, środowisko wg wpływu, lista kontrolna, najbliższa zmiana", async () => {
+  const a = await skill("bench-analysis/analytics.mjs");
+  assert.equal(a.failureCategory({ redGuards: ["tests/x"], judge: 0.97, hasJudge: true, threshold: 0.7 }), "requirement");
+  assert.equal(a.failureCategory({ redGuards: [], judge: 0.5, hasJudge: true, threshold: 0.7 }), "substance");
+  assert.equal(a.failureCategory({ redGuards: ["tests/x"], judge: 0.5, hasJudge: true, threshold: 0.7 }), "both");
+  assert.equal(a.failureCategory({ redGuards: [], judge: null, hasJudge: false, threshold: 0.7 }), "other");
+  assert.deepEqual(
+    a.guardReason({ checks: [{ name: "ok", exit: 0 }, { name: "research-artifact", exit: 1, log_tail: "[bench] anchors: x\n[bench] FAIL anchors: only 3/10 resolve\n" }] }),
+    { check: "anchors", text: "anchors: only 3/10 resolve" },
+  );
+  assert.deepEqual(a.guardReason({ checks: [{ name: "vitest", exit: 2, log_tail: "boom" }] }), { check: "vitest", text: "vitest: kod wyjścia 2" });
+  assert.equal(a.excludedKind({ quota: { reset_at: "t" } }).kind, "quota");
+  assert.equal(a.excludedKind({ stopped: { reason: "budget" } }).kind, "stopped");
+  assert.deepEqual(a.excludedKind({ infra_failure: true, failure_kind: "harness" }), { kind: "infra", detail: "harness" });
+
+  // Środowisko: jeden obraz = nic; ten sam toolchain = kosmetyka; inny = istotne; brak zapisu = niepotwierdzone.
+  assert.equal(a.classifyEnvironment([{ environment_id: "x", toolchain: null }, { environment_id: "x", toolchain: null }]), null);
+  assert.equal(a.classifyEnvironment([{ environment_id: "x", toolchain: tc("26") }, { environment_id: "y", toolchain: tc("26") }]).severity, "cosmetic");
+  const material = a.classifyEnvironment([{ environment_id: "x", toolchain: tc("22") }, { environment_id: "y", toolchain: tc("26", "e1") }]);
+  assert.equal(material.severity, "material");
+  assert.deepEqual(material.changed, ["NODE_VERSION 22→26", "environment/ zmienione"]);
+  const legacy = [{ environment_id: "x", kit_version: "0.46.0" }, { environment_id: "y", kit_version: "0.46.1", toolchain: tc("26") }];
+  assert.equal(a.classifyEnvironment(legacy).severity, "unverified");
+  assert.deepEqual(a.classifyEnvironment(legacy).kits, ["0.46.0", "0.46.1"]);
+  assert.equal(a.classifyEnvironment(legacy, { verified: true }).severity, "cosmetic");
+
+  // Lista kontrolna: ten sam brak w każdej próbie modelu = uporczywy; brak u wszystkich = uniwersalny.
+  const items = [{ id: "K1", label: "one" }, { id: "K2", label: "two" }];
+  const cl = a.checklistSummary(items, [
+    { model: "m1", trial: 1, passed: true, checklist: { K1: { status: "hit" }, K2: { status: "miss" } } },
+    { model: "m1", trial: 2, passed: true, checklist: { K1: { status: "partial" }, K2: { status: "miss" } } },
+    { model: "m2", trial: 1, passed: true, checklist: { K1: { status: "hit" }, K2: { status: "miss" } } },
+    { model: "m2", trial: 2, passed: false, checklist: null },
+  ]);
+  assert.deepEqual(cl.models.find((m) => m.model === "m1").hit_rate, { K1: 0.75, K2: 0 });
+  assert.deepEqual(cl.consistent_misses, [{ model: "m1", id: "K2", label: "two", trials: 2 }]);
+  assert.deepEqual(cl.universal_misses, ["K2"]);
+  assert.equal(cl.unscored_attempts, 1);
+
+  // Najbliższa zmiana: zaliczona próba wybranego modelu tuż nad progiem, w szumie sędziego.
+  const flip = a.closestFlip([
+    { task: "t1", pick: [{ trial: 1, passed: true, judge: 0.95 }, { trial: 2, passed: true, judge: 0.75 }], rival: [{ trial: 1, passed: true, judge: 0.9 }, { trial: 2, passed: true, judge: 0.9 }] },
+    { task: "t2", pick: [{ trial: 1, passed: true, judge: 0.9 }], rival: [{ trial: 1, passed: false, judge: 0.97, category: "requirement" }] },
+  ], { threshold: 0.7, noise: 0.1 });
+  assert.equal(flip.task, "t1");
+  assert.equal(flip.trial, 2);
+  assert.equal(flip.within_noise, true);
+  assert.deepEqual(flip.task_outcome, { from: "remis", to: "porażka" });
+  // Gdy jedyny ruch to wymóg rywala: wskazany jako wymóg, nie jako ocena.
+  const req = a.closestFlip([{ task: "t2", pick: [{ trial: 1, passed: true, judge: null }], rival: [{ trial: 1, passed: false, judge: 0.97, category: "requirement" }] }], { threshold: 0.7 });
+  assert.equal(req.kind, "requirement");
+  assert.equal(req.side, "rival");
+  assert.equal(a.plural(22, "zadanie", "zadania", "zadań"), "22 zadania");
+  assert.equal(a.plural(12, "zadanie", "zadania", "zadań"), "12 zadań");
+});
+
+test("bench-analysis: dwa rodzaje pracy — fasety z deklaracji, metryki kodu tylko przy referencji kodowej, lista kontrolna, porażki, werdykt od pytania", () => {
+  const root = analysisInstance([
+    // Kod: przebudowa kitu (dwa digesty, ten sam toolchain) — tylko notka.
+    codeTask({ trials: codeTask().trials.map((t, i) => ({ ...t, env: i % 2 ? "sha256:old" : "sha256:new", toolchain: tc("26") })) }),
+    researchTask(),
+  ]);
+  const out = summarizeJson(ANALYSIS, root);
+
+  // Werdykt prowadzi: pytanie z backlogu, odpowiedź, pewność, co by obaliło.
+  assert.equal(Object.keys(out)[0], "verdict");
+  assert.equal(out.verdict.question.text, "can bugfixes in app go to model-b instead of model-a?");
+  assert.equal(out.verdict.question.source, "backlog");
+  assert.ok(out.verdict.answer.pick);
+  assert.equal(out.verdict.confidence.level, "provisional");
+  assert.ok(out.verdict.confidence.reasons.some((r) => /poniżej 6/.test(r)));
+  assert.ok(out.verdict.overturn.closest_flip);
+  assert.match(out.verdict.narrative[0], /^Pytanie: can bugfixes/);
+  assert.ok(out.verdict.narrative.some((l) => /^Co by to obaliło: /.test(l)));
+  const flag = summarizeJson(ANALYSIS, root, "--question", "Which model for this repo?");
+  assert.deepEqual([flag.verdict.question.text, flag.verdict.question.source], ["Which model for this repo?", "flag"]);
+
+  // Środowisko: ten sam toolchain w dwóch obrazach to notka, nie blokada.
+  assert.equal(out.health.status, "no_alerts");
+  assert.equal(out.health.warnings.length, 0);
+  assert.match(out.health.notes[0], /fix-rounding: 2 obrazy, ten sam toolchain/);
+
+  // Fasety: zadanie kodowe na domyślnych, research na zadeklarowanych; unia ponad zadaniami.
+  assert.deepEqual(out.quality.facets_by_task["fix-rounding"], { facets: ["scope-discipline", "convention-fit", "diff-economy", "tests-for-change"], source: "default" });
+  assert.deepEqual(out.quality.facets_by_task["research-auth"], { facets: ["findings-correctness", "evidence"], source: "rubric" });
+  assert.deepEqual(out.quality.criteria, ["scope-discipline", "convention-fit", "diff-economy", "tests-for-change", "findings-correctness", "evidence"]);
+  const qa = out.quality.models.find((m) => m.model === "model-a");
+  assert.equal(qa.criteria["findings-correctness"].tasks, 1);
+  assert.equal(qa.criteria["convention-fit"].tasks, 1);
+  assert.deepEqual(out.quality.rubric_gaps, [], "rubryka z deklaracją `facets` nie jest luką bloku jakości");
+
+  // Metryki kodu: liczby przy referencji kodowej, null (nie 0) przy dokumencie.
+  const code = out.tasks.find((t) => t.task === "fix-rounding");
+  const doc = out.tasks.find((t) => t.task === "research-auth");
+  assert.equal(code.reference.kind, "code");
+  assert.equal(code.reference.prod_lines, 10);
+  assert.equal(code.models[0].quality.size_vs_reference, 0.5);
+  assert.deepEqual([doc.reference.kind, doc.reference.code_metrics, doc.reference.prod_lines], ["document", false, null]);
+  for (const m of doc.models) assert.deepEqual([m.quality?.size_vs_reference ?? null, m.quality?.test_lines ?? null, m.quality?.outside_reference_files ?? null], [null, null, null]);
+  assert.equal(out.quality.code_metrics_tasks, 1);
+  assert.equal(qa.size_vs_reference_median, 0.5);
+
+  // Lista kontrolna: heatmapa punktów × próby, model-b pudłuje K3 za każdym razem.
+  assert.equal(code.checklist, undefined);
+  assert.equal(doc.checklist.attempts.length, 6);
+  assert.deepEqual(doc.checklist.consistent_misses.map((c) => [c.model, c.id]), [["model-b", "K3"]]);
+  assert.equal(doc.checklist.models.find((m) => m.model === "model-a").hit_rate.K3, 5 / 6);
+  assert.deepEqual(out.quality.checklist.models.find((m) => m.model === "model-b").consistent_misses.map((c) => c.id), ["K3"]);
+
+  // Porażki: substancja (sędzia poniżej progu) kontra wymóg (czerwony guard przy dobrej ocenie), powód z logu guarda.
+  const fb = out.failures.by_model.find((m) => m.model === "model-b");
+  assert.deepEqual([fb.substance, fb.requirement, fb.both], [1, 1, 0]);
+  const req = out.failures.list.find((f) => f.category === "requirement");
+  assert.deepEqual([req.task, req.judge, req.check], ["research-auth", 0.95, "anchors"]);
+  assert.match(req.reason, /^anchors: only 3\/10 anchors resolve/);
+  const sub = out.failures.list.find((f) => f.category === "substance");
+  assert.match(sub.reason, /^correctness 0\.20: correctness note/);
+
+  // Guard opisuje się sam: komentarz nagłówka check.yaml zamiast "testy z PR-a".
+  assert.equal(doc.evaluation.gates[0].what, "Research-only task: structural guard of the research document.");
+  assert.equal(code.evaluation.gates[0].label, "testy z PR-a");
+
+  // Strona: werdykt nad wszystkim, porażki, heatmapa listy; bez kolumn kodu tylko gdy żadnego zadania kodowego.
+  const html = join(root, "s.html");
+  execFileSync(process.execPath, [ANALYSIS, "--root", root, "--html", html], { stdio: "ignore" });
+  const page = readFileSync(html, "utf8");
+  const script = page.match(/<script>([\s\S]*?)<\/script>/g).map((x) => x.slice(8, -9)).join("\n");
+  const nodeVm = execFileSync(process.execPath, ["-e", 'const vm=require("vm");const el={innerHTML:"",style:{},addEventListener(){}};vm.runInNewContext(require("fs").readFileSync(0,"utf8"),{document:{getElementById:()=>el}});process.stdout.write(el.innerHTML)'], { input: script, encoding: "utf8" });
+  assert.ok(nodeVm.indexOf('class="task decision"') < nodeVm.indexOf("Zbiorczo"), "werdykt przed tabelami");
+  assert.match(nodeVm, /class="vq">can bugfixes in app go to model-b instead of model-a\?</);
+  assert.match(nodeVm, /Porażki — dlaczego próby nie zaliczyły/);
+  assert.match(nodeVm, /Lista kontrolna rubryki — punkt po punkcie/);
+  assert.match(nodeVm, /Rozmiar vs referencja/);
+});
+
+test("bench-analysis: istotna zmiana toolchainu blokuje werdykt; próby bez zapisu toolchainu — ostrożnie, z flagą operatora", () => {
+  const material = analysisInstance([codeTask({ trials: codeTask().trials.map((t, i) => ({ ...t, env: i % 2 ? "sha256:a" : "sha256:b", toolchain: tc(i % 2 ? "22" : "26") })) })], { template: false });
+  const m = summarizeJson(ANALYSIS, material);
+  assert.equal(m.health.status, "review");
+  assert.equal(m.health.items[0].severity, "material");
+  assert.match(m.health.warnings[0], /zmiana toolchainu między próbami \(NODE_VERSION (22→26|26→22)\)/);
+  assert.equal(m.verdict.answer.provisional, true);
+  assert.equal(m.verdict.overturn.gated_by[0].severity, "material");
+
+  const legacy = analysisInstance([codeTask({ trials: codeTask().trials.map((t, i) => ({ ...t, env: i % 2 ? "sha256:a" : "sha256:b", kit: i % 2 ? "0.46.0" : "0.46.1" })) })], { template: false });
+  const l = summarizeJson(ANALYSIS, legacy);
+  assert.equal(l.health.status, "review");
+  assert.match(l.health.warnings[0], /2 obrazy środowiska \(kit 0\.46\.0 → 0\.46\.1\) bez zapisanego toolchainu/);
+  const ok = summarizeJson(ANALYSIS, legacy, "--environment-verified");
+  assert.equal(ok.health.status, "no_alerts");
+  assert.match(ok.health.notes[0], /potwierdzone przez operatora/);
+});
+
+test("bench-analysis: zgodność wstecz — instancja bez deklaracji daje wszystkie pola 0.46.2 bez zmian", () => {
+  // Zadanie kodowe, nic nie zadeklarowane (bez facets/checklist/Reference kind/
+  // toolchainu), jeden obraz, porażka substancji. Wyjście 0.46.2 musi być
+  // podzbiorem nowego — nowe pola wolno tylko dodać.
+  const root = analysisInstance([codeTask({ decision: null, trials: codeTask().trials.map((t) => ({ ...t, env: "sha256:one" })) })], { template: false });
+  const strip = (o) => { delete o.generated_at; delete o.root; return o; };
+  const before = strip(summarizeJson(BASELINE, root));
+  const after = strip(summarizeJson(ANALYSIS, root));
+  const subset = (old, now, path) => {
+    if (old === null || typeof old !== "object") return assert.deepEqual(now, old, path);
+    assert.equal(typeof now, "object", path);
+    if (Array.isArray(old)) {
+      assert.equal(now.length, old.length, path);
+      return old.forEach((v, i) => subset(v, now[i], `${path}[${i}]`));
+    }
+    for (const k of Object.keys(old)) subset(old[k], now[k], `${path}.${k}`);
+  };
+  subset(before, after, "$");
+  assert.equal(after.verdict.question.text, null);
+  assert.match(after.verdict.narrative[0], /nie zadeklarowane/);
+  assert.equal(after.failures.list[0].category, "substance");
 });

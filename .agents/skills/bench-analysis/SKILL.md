@@ -8,11 +8,15 @@ description: >-
   reliability, quality of the passing work, price. Computes everything
   deterministically with summarize.mjs over the tracked results/ tree —
   per task: pass rate with interval, pass^k, cost per acceptable
-  result, quality of passing attempts (judge criteria, diff size vs the
-  reference change), review burden, excluded attempts; across tasks:
+  result, quality of passing attempts (the rubric's declared quality
+  facets, diff size vs a reference code change), a per-item checklist
+  heatmap when the rubric declares one, failures sorted into substance /
+  requirement / excluded, review burden; across tasks:
   class × model (tasks as the unit), paired comparisons on shared
   tasks (sign test) for pass rate and for quality, defects the tests
-  missed, and how big a difference the task set can resolve. Renders a one-page
+  missed, and how big a difference the task set can resolve. Leads with
+  the question being decided (backlog Decision), a provisional verdict
+  with its confidence and what would overturn it; renders a one-page
   HTML verdict and a short narrative; explains surprising results from
   preserved attempts (EXPLAIN.md). Use after bench-evaluate, when a new
   model is compared with the incumbent, or when the user asks "analyse
@@ -54,20 +58,40 @@ So the decision runs on three axes, in this order:
 1. **reliability** — pass rate (the gate), ranked on the interval's
    lower bound;
 2. **quality of the passing work** — the judge's score of passing
-   attempts, the rubric's quality block (`scope-discipline`,
-   `convention-fit`, `diff-economy`, `tests-for-change`, fixed names in
-   every rubric — RUBRIC_AUTHORING.md), the size of the code change
-   against the reference commit, files touched outside it;
+   attempts, the rubric's **quality facets** (declared with `facets` in
+   the rubric frontmatter; without a declaration the code quality block
+   `scope-discipline`, `convention-fit`, `diff-economy`,
+   `tests-for-change` — RUBRIC_AUTHORING.md), and, only when the task's
+   reference is a code change (`Reference kind`, default `code`), the
+   size of the change against the reference commit and files touched
+   outside it;
 3. **price** — cost per acceptable result; the cheaper of two models
    indistinguishable on 1 and 2 is the better pick.
 
 A model drops out only on a **resolved** difference (sign test over
 tasks) on axis 1, then on axis 2; among those left, price decides.
 
-Read `health` before presenting rankings. For `review`, lead with the
-warnings and withhold a routing decision until the flagged cases have
-been inspected. Report timeouts separately, including timed-out passes.
-A missing historical environment fingerprint means unknown parity.
+Read `health` before presenting rankings. `health.items` are ranked by
+impact (`material` → `unverified` → `review` → `info`). Only the first
+three set `status: review` and make the verdict provisional; `info`
+lands in `health.notes`. For `review`, lead with the warnings and
+withhold a routing decision until the flagged cases have been
+inspected. Report timeouts separately, including timed-out passes.
+
+Environment warnings come from the attempts' toolchain fingerprint
+(`attempt.json.toolchain`, recorded from 0.47.0: `*_VERSION`
+declarations of the base image plus the `environment/` hash):
+
+- `material`: different toolchains between attempts of one task. The
+  comparison may measure the environment. This gates the verdict.
+- `info` (cosmetic): different image digests, same toolchain (e.g. a
+  kit rebuild). Mention it, nothing to do.
+- `unverified`: different digests, and attempts from before 0.47.0
+  recorded no toolchain. This is treated as gating. Check the
+  `environment/` and kit history between those attempts. If the
+  toolchain did not change, say so and pass `--environment-verified`
+  (the page records that the operator confirmed it). Never pass the
+  flag without that check.
 
 ## Hard rules
 
@@ -93,7 +117,11 @@ A missing historical environment fingerprint means unknown parity.
    Reading a tie on reliability as "equal, so take the cheaper one"
    while skipping quality is the single most common way a summary
    misleads; reading it as "nothing to say until more trials" is the
-   second — the passing attempts already say a lot.
+   second — the passing attempts already say a lot. The headline is
+   `verdict`: the question, the answer, its confidence and what would
+   overturn it. `verdict.narrative` is assembled from computed fields
+   only. Quote it or paraphrase it, and do not add numbers it does not
+   contain.
 4. **Eras are not mixed.** `summarize.mjs` keeps only each task's
    current era (highest scoring version, preferring the era judged on
    the configured `judge.mode` path) and counts the rest per cell as
@@ -114,7 +142,9 @@ A missing historical environment fingerprint means unknown parity.
    observation. It does enter the *analysis*: the size of the code
    change against the reference and files outside it are part of the
    quality axis — read next to the judge's score, never alone (a short
-   diff that skipped a requirement is not economy).
+   diff that skipped a requirement is not economy). They exist only
+   for tasks whose reference is a code change. Elsewhere they are
+   `null` and hidden, never zero.
 
 11. **Quality differences need the noise threshold.** One judge reading
     of one attempt moves by about ±0.1 between evaluations; a
@@ -153,6 +183,22 @@ A missing historical environment fingerprint means unknown parity.
     lists the anchor class). Report them apart; never route work on
     them.
 
+13. **A failure has a category, and the category is the lesson.**
+    `failures` sorts every non-passing, non-excluded attempt by its own
+    gate: `substance` (the judge alone is below the threshold),
+    `requirement` (a weighted guard is red while the judge passed:
+    good work that missed a stated requirement), `both`, `other`.
+    Excluded attempts (`infra`, `quota`, `stopped`) are counted apart.
+    The reason is the guard's own `[bench] FAIL <check>: …` line, or
+    the lowest judge criterion. Never report a bare "FAIL 0.78". Say
+    which category it was, next to the judge's score.
+14. **A checklist is an observation, not a score.** When a rubric
+    declares `checklist`, `tasks[].checklist` holds the items ×
+    attempts matrix, per-model hit rates and `consistent_misses` (an
+    item a model misses in every trial). Name a consistent miss in a
+    sentence. An item every model misses (`universal_misses`) points
+    at the task or the rubric before the models.
+
 ## Tools
 
 From the instance root, with this skill's directory as `<skill>`:
@@ -166,6 +212,12 @@ node <skill>/summarize.mjs --root . --task <slug>         # one task
 node <skill>/summarize.mjs --root . --html summary.html \
   --eyebrow "<kicker>" --title "<title>" --lede "<one or two sentences>"
 ```
+
+`--question "<text>"` sets the question the verdict answers (default:
+the backlog's `Decision` of the tasks in scope; several different
+decisions are listed as `verdict.question.variants`).
+`--environment-verified` marks image differences without a recorded
+toolchain as confirmed cosmetic (see `health` above).
 
 `--judge-noise <x>` sets the threshold below which two quality scores
 are a tie (default 0.1, assumed; pass the value this instance
@@ -224,7 +276,24 @@ on how far the run got. Say plainly what is missing.
 
 ### 2. Compute
 
-Run `summarize.mjs` and read the JSON.
+Run `summarize.mjs` and read the JSON. Start from `verdict`:
+
+- `question` — `{text, source: backlog|flag|null, tasks, variants}`;
+- `answer` — `{pick, provisional, decided_by, still_in, dropped}` (the
+  reliability → quality → price decision);
+- `comparisons[]` — pick vs each rival: reliability (wins/ties/losses
+  over tasks, mean pp, sign-test p), quality of passes (within judge
+  noise or not), cost per acceptable result;
+- `confidence` — `{level: resolved|provisional|none, tasks, trials,
+  reasons[]}`;
+- `overturn` — `gap` (the observed reliability gap, the shared tasks
+  that would resolve it and how many more are needed), `closest_flip`
+  (the single attempt whose gate outcome is nearest to changing a
+  task's win/tie/loss for the pair: its judge margin to the threshold,
+  whether that is within judge noise, or a red requirement), `gated_by`
+  (the health items that hold the verdict);
+- `failures` (per-model counts by category per rule 13, the reason per
+  attempt) and `narrative`.
 
 **Per task × model** — keep separate rows for different profile IDs,
 even when the concrete model is identical. Use the result's saved
@@ -258,12 +327,16 @@ would resolve it. `cheapest_in_tie` is context only.
   with wins/ties/losses, mean difference, sign-test p and `resolved`;
 - `power`: what the task set can resolve and what a smaller gap needs;
 - `quality`: per model the judge score of passing attempts (mean over
-  tasks with an interval), the quality-block criteria (with how many
-  tasks carry each), code size against the reference (median ratio),
-  files outside the reference, cost per acceptable result; `paired`
+  tasks with an interval), the quality facets (`quality.criteria` is the union, per task in
+  `facets_by_task` with `source: rubric|default`, each with how many
+  tasks carry it), code size against the reference (median ratio) and
+  files outside it (only from tasks with a code reference:
+  `code_metrics_tasks`), the checklist hit rate per model
+  (`quality.checklist`), cost per acceptable result; `paired`
   quality comparisons with the noise threshold; `below_best` (defects
-  the tests missed); `rubric_gaps` (tasks whose rubric lacks the
-  quality block — the criteria columns then rest on fewer tasks); and
+  the tests missed); `rubric_gaps` (tasks whose rubric declares
+  no `facets` and lacks part of the default block, so the criteria
+  columns rest on fewer tasks); and
   `decision`, which applies the order reliability → quality → price
   (`pick`, `provisional`, `dropped` with the axis and p);
 - `anchors`: the `anchor`-class tasks (rule 10), reported per model on
@@ -303,15 +376,18 @@ this is a question, not a gate.
 ### 4. Render
 
 Produce the page with `--html`, passing the header flags from step 3.
-It leads with the verdict — the model, the price of one acceptable
-result, and the tie note if there is one — then the table, then the
-footnotes that define the two non-obvious columns.
+It leads with the question and the verdict block (answer, comparisons,
+failures, confidence, what would overturn it, blocking warnings and
+notes), then the tables, the failures section, and per task the
+checklist heatmap when the rubric declares one.
 
 ### 5. Write the narrative
 
 The page carries the numbers; your text carries what the numbers do not
 say. Keep it to a few lines and include, when true:
 
+- **the question and the answer first**: `verdict.narrative[0..1]`,
+  in the user's words where the Decision line was written for them;
 - **the decision**: route this class of work to X at $N per acceptable
   result, and on which axis it was decided (reliability, quality, or
   price among the indistinguishable — then *provisional*). It is a
@@ -327,15 +403,19 @@ say. Keep it to a few lines and include, when true:
   setup (harness, judge) before the models;
 - **the resolution**: what difference these tasks can tell apart, and
   how many more tasks a closer call would need;
-- **what the failures were**, if any model failed — one sentence of
-  cause from the preserved attempts (EXPLAIN.md does the deep version;
+- **what the failures were**, if any model failed — the category per
+  rule 13 and the guard's or judge's own reason, e.g. "2 × requirement:
+  anchors guard red at judge 0.97" (EXPLAIN.md does the deep version;
   do not duplicate it here);
+- **what would overturn it**: `overturn.gap` and `overturn.closest_flip`
+  in one sentence each;
 - **the confidence**: trial counts, and which comparisons the sample
   cannot support;
 - **the gaps**: unmeasured cells with reasons, more than one era,
-  guards that discriminated nothing, rubrics without the quality block
-  (`rubric_gaps`: their next version adds it, and a re-evaluation of
-  the preserved attempts — no new attempts — fills the comparison);
+  guards that discriminated nothing, rubrics without declared facets or
+  the quality block (`rubric_gaps`: their next version adds `facets`
+  or the block, and a re-evaluation of the preserved attempts — no new
+  attempts — fills the comparison);
 - **the expiry**: this holds for these model versions and this task
   definition.
 
