@@ -28,9 +28,14 @@
  *
  * Użycie:
  *   node mine-prs.mjs --repo .repos/<nazwa> [--ref origin/HEAD] [--since 365]
- *        [--max-files 12] [--max-lines 800] [--limit 30] [--all] [--json] [--jobs <n>] [--no-cache]
+ *        [--max-files 20] [--max-lines 1500] [--limit 30] [--all] [--json] [--jobs <n>] [--no-cache]
  *   node mine-prs.mjs --repo .repos/<nazwa> show <sha> [--json]
  *   node mine-prs.mjs --repo .repos/<nazwa> emit <sha> --out <dir>
+ *
+ * Ranking woli zmiany szerokie (3+ pliki kodu, M albo L): małe zadania
+ * zwykle przechodzi każdy model, więc nie rozróżniają modeli. Małe zostają
+ * na liście, niżej. Rozmiar to nie trudność: duża zmiana bywa kilkoma
+ * zadaniami naraz, więc ocenia ją człowiek albo agent (MINING.md §2).
  *
  * Formaty merge'y: GitHub (`Merge pull request #N from …`, squash `… (#N)`),
  * GitLab (`Merge branch 'x' into 'y'` + `See merge request grupa/projekt!N`
@@ -846,11 +851,14 @@ if (mode === "scan") {
       );
     }
   }
-  const maxFiles = Number(flag("--max-files", "12"));
-  const maxLines = Number(flag("--max-lines", "800"));
+  const maxFiles = Number(flag("--max-files", "20"));
+  const maxLines = Number(flag("--max-lines", "1500"));
   const limit = Number(flag("--limit", "30"));
   const metas = parseMeta(git("log", "--first-parent", "--no-show-signature", `--since=${sinceDate}`, META_FORMAT, ref));
   const all = [];
+  // Zmiany, które odpadły WYŁĄCZNIE za rozmiar: bez tej liczby użytkownik nie
+  // wie, że większość jego pracy nie weszła na listę.
+  let excludedBySize = 0;
   for (const meta of metas) {
     let c;
     try {
@@ -859,8 +867,10 @@ if (mode === "scan") {
       if (e instanceof MineError) continue; // korzeń / granica płytkiego klonu
       throw e;
     }
+    const usable = c.excluded.length === 0;
     if (c.src_files.length > maxFiles) c.excluded.push(`>${maxFiles} plików kodu`);
     if (c.src_lines > maxLines) c.excluded.push(`>${maxLines} linii kodu`);
+    if (usable && c.excluded.length) excludedBySize++;
     all.push(c);
   }
   // Sprzężenie tylko dla tych, którzy przeszli tanie wykluczenia — to jest
@@ -925,30 +935,41 @@ if (mode === "scan") {
   }
   // Ranking: praca produktowa (feat/fix/perf/refactor) przed utrzymaniową
   // (ci/chore/build/docs/style/test) — decyzje routingu dotyczą tej pierwszej.
-  // Potem sprzężenie do MAX_PROMPT_NAMES nazw (prompt poda je dosłownie —
-  // typowy feature PR ma 1–3) przed szerszym; potem rozmiar M > S > L,
-  // świeżość. Sprzężenie jako twarde "na koniec" chowało większość
+  // Potem zmiany szerokie (3+ pliki kodu, M albo L) przed resztą, bo to one
+  // rozróżniają modele. Potem sprzężenie do MAX_PROMPT_NAMES nazw (prompt
+  // poda je dosłownie — typowy feature PR ma 1–3) przed szerszym; potem
+  // większe przed małymi, świeżość. Sprzężenie jako twarde "na koniec" chowało większość
   // prawdziwych featurów za drobnymi zmianami bez sprzężenia.
   const MAX_PROMPT_NAMES = 3;
   const MAINTENANCE = /^(ci|chore|build|docs|style|test)(\(|!|:)/i;
   const maintenance = (c) => MAINTENANCE.test(c.title) || c.class_hint === "test-only";
   const wideCoupling = (c) => (c.coupled?.length ?? 0) > MAX_PROMPT_NAMES;
-  const sizeRank = { M: 0, S: 1, L: 2 };
+  // Szerokość przed sprzężeniem, bo szerokie zmiany z natury wprowadzają
+  // więcej nazw. M i L są równe: sama długość nie czyni zadania trudniejszym.
+  const BROAD_FILES = 3;
+  const small = (c) => c.size === "S";
+  const narrow = (c) => small(c) || c.src_files.length < BROAD_FILES;
   const ranked = all
     .filter((c) => has("--all") || c.excluded.length === 0)
     .sort(
       (a, b) =>
         (a.excluded.length > 0) - (b.excluded.length > 0) ||
         maintenance(a) - maintenance(b) ||
+        narrow(a) - narrow(b) ||
         wideCoupling(a) - wideCoupling(b) ||
-        sizeRank[a.size] - sizeRank[b.size] ||
+        small(a) - small(b) ||
         b.date.localeCompare(a.date),
     )
     .slice(0, limit);
   if (has("--json")) {
-    console.log(JSON.stringify({ repo: resolve(repo), scanned: all.length, candidates: ranked }, null, 2));
+    const limits = { max_files: maxFiles, max_lines: maxLines };
+    console.log(JSON.stringify({ repo: resolve(repo), limits, scanned: all.length, excluded_by_size: excludedBySize, candidates: ranked }, null, 2));
   } else {
-    console.log(`mine-prs: ${all.length} zmian w historii (${since} dni), kandydatów: ${ranked.length}${has("--all") ? " (z wykluczonymi)" : ""}\n`);
+    console.log(`mine-prs: ${all.length} zmian w historii (${since} dni), kandydatów: ${ranked.length}${has("--all") ? " (z wykluczonymi)" : ""}`);
+    if (excludedBySize) {
+      console.log(`odrzucone tylko za rozmiar (>${maxFiles} plików albo >${maxLines} linii kodu): ${excludedBySize}`);
+    }
+    console.log("");
     for (const c of ranked) {
       const coupling = !c.test_files.length
         ? "bez testów"
@@ -959,7 +980,7 @@ if (mode === "scan") {
             : NO_COUPLING;
       console.log(
         `${c.sha.slice(0, 10)} ${prLabel(c.pr).padEnd(6)} ${c.size} ${String(c.class_hint ?? "?").padEnd(11)} ` +
-          `${c.src_files.length} kod / ${c.test_files.length} test  ${c.title.slice(0, 70)}`,
+          `${c.src_files.length} kod / ${c.test_files.length} test / ${c.src_lines} linii  ${c.title.slice(0, 70)}`,
       );
       const shape = c.shape?.length ? ` | kształt: ${shapeSummary(c.shape)}` : "";
       console.log(`             ${coupling}${shape}${c.excluded.length ? ` | wykluczony: ${c.excluded.join(", ")}` : ""}`);

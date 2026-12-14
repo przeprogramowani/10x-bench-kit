@@ -26,10 +26,18 @@ shows the excluded ones with reasons). Per candidate: PR number,
 size S/M/L, a class hint, **coupling**, i.e. the names the change
 *introduces* that its tests *use*, and **shape**: added test lines that
 pin call order or counts, error text or copy the change introduced, DOM
-structure, snapshots (§3). Product work ranks above maintenance, low
-coupling above high, M/S above L, recent above old. `show` prints one
-candidate in full, shape lines with file:line; `emit` extracts it for
-the build (BUILD.md step 1).
+structure, snapshots (§3). Product work ranks above maintenance, M/L
+changes in 3+ code files above the rest, low coupling above high, M/L
+above S, recent above old. `show` prints one candidate in full, shape
+lines with file:line; `emit` extracts it for the build (BUILD.md
+step 1).
+
+Larger changes come first because every model tends to pass the small
+ones, and a tie says nothing about which model to use. The limits are
+20 code files and 1500 code lines (`--max-files`, `--max-lines`).
+`excluded_by_size` counts the changes that would qualify but for those
+limits. Always tell the user this number: in a repo with large PRs it
+can be most of their work.
 
 ## 1. The user named a change
 
@@ -48,24 +56,47 @@ searched and offer §2. A change without tests can't become a task.
 
 ## 2. The user named nothing
 
+Propose the harder changes when the repo has them. Don't ask the user to
+choose a level; small changes only fill the list when there aren't
+enough harder ones, and then say so.
+
 One subagent on a cheap model (`model: sonnet` in Claude Code, a mini
 or Flash model elsewhere) runs `mine-prs.mjs --repo .repos/<name>
---since 90 --limit 30 --json` and returns **3–5 candidates**, at least
-one bugfix, one feature and one refactor when the quarter has them.
-One row each: SHA, PR, title, kind, size, coupling count, one sentence
-on what the developer was asked to do, one on why it makes a good task.
-Brief it with the classes `bench backlog` reports as thin and the
-existing tasks (don't propose those again). It prefers:
+--since 90 --limit 30 --json` and returns **3–5
+candidates**, at least one bugfix, one feature and one refactor when
+the quarter has them. One row each: SHA, PR, title, kind, size with
+code files and lines, coupling count, expected difficulty (below), one
+sentence on what the developer was asked to do, one on why it makes a
+good task. It also returns `excluded_by_size`. Brief it with the
+classes `bench backlog` reports as thin and the existing tasks (don't
+propose those again). It prefers:
 
 - uncoupled or lightly coupled tests that assert effects rather than
   call sequences or exact strings (two correct implementations pass
   them alike);
-- S/M size: L changes are often several intents in one PR;
+- `medium` or `high` expected difficulty (below), usually M/L changes in
+  3+ files;
+- one intent per change. L changes are often several intents in one PR:
+  read the title, description and file list, and drop a change whose
+  request needs an "and also";
 - tests that run without external services (databases, APIs) the
   container can't provide.
 
+**Expected difficulty** is a judgement with a reason, not a size label:
+`low`, `medium` or `high`. Size alone doesn't make a task hard; a long
+mechanical rename is `low`. It goes up when the change
+
+- spans modules that must agree with each other;
+- needs existing code or conventions found first, with no file named in
+  the request;
+- has edge cases the request implies but doesn't list.
+
+It goes down with every name the prompt must give away (coupling). This
+is a guess before the first run; the pass rates are the measurement.
+
 Fewer than three usable candidates: widen to `--since 180` and say so.
-Show the table; ask: all, a subset, or something else?
+Show the table, and under it how many changes were left out for size
+only. Ask: all, a subset, or something else?
 
 ## 3. Coupling and shape
 
@@ -107,7 +138,8 @@ One entry per candidate, per BACKLOG_TEMPLATE.md.
 - **From history:** Source, Pin, Reference, Hidden tests, Coupled
   names.
 - **Proposed by you:** Guidance level (a symptom-only issue reads as
-  product-level, a PR naming the module as directional), Time limit,
+  product-level, a PR naming the module as directional), Time limit
+  (scale it with the size; an L task needs more than an S one),
   Evaluation axis (what reviewers asked for or pushed back on),
   Description (intent only).
 - **Confirmed by the user, once per batch:** Class (from the class

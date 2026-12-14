@@ -79,8 +79,10 @@ for:
      §1), show SHA, title, date, files, tests yes/no and coupling, and
      ask "is this the one?".
    - **The user named nothing:** one cheap subagent proposes 3–5
-     candidates from the last quarter (MINING.md §2). Show one table
-     and ask: all, a subset, or something else?
+     candidates from the last quarter, harder ones first (MINING.md §2).
+     Show one table with size and expected difficulty, say how many
+     changes were left out for size only, and ask: all, a subset, or
+     something else?
 3. **Write orders.** For each accepted change: coupling decision
    (MINING.md §3), then one entry in `tasks/backlog.md` per
    BACKLOG_TEMPLATE.md. Propose Class and Decision for the whole batch

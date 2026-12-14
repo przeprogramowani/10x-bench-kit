@@ -63,6 +63,54 @@ test("mine-prs: skan równoległy i z cache'em = skan szeregowy", () => {
   }
 });
 
+// Ranking woli zmiany szerokie (3+ pliki, M/L), małe zostają niżej na liście.
+// Skan mówi, ile zmian odpadło wyłącznie za rozmiar.
+test("mine-prs: większe zmiany pierwsze, odrzuceni za rozmiar są policzeni", () => {
+  const dir = mkdtempSync(join(tmpdir(), "mine-size-"));
+  const git = (...a) =>
+    execFileSync("git", ["-C", dir, "-c", "user.email=t@t", "-c", "user.name=t", "-c", "core.autocrlf=false", ...a], { encoding: "utf8" });
+  const write = (path, text) => {
+    mkdirSync(dirname(join(dir, path)), { recursive: true });
+    writeFileSync(join(dir, path), text);
+  };
+  // Zmiana o zadanej liczbie plików kodu i linii na plik, z testem albo bez.
+  const change = (name, files, lines, withTest = true) => {
+    for (let f = 0; f < files; f++) write(`src/${name}/f${f}.ts`, Array.from({ length: lines }, (_, l) => `// ${name} ${f} ${l}\n`).join(""));
+    if (withTest) write(`src/${name}/a.test.ts`, 'test("a", () => expect(1).toBe(1));\n');
+    git("add", "-A");
+    git("commit", "-qm", `feat: ${name}`);
+  };
+  const run = (...extra) =>
+    execFileSync(process.execPath, [MINE, "--repo", dir, "--no-cache", ...extra], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  const json = (...extra) => JSON.parse(run("--json", ...extra));
+  const titles = (r) => r.candidates.map((c) => c.title.replace("feat: ", ""));
+  try {
+    git("init", "-q", "-b", "main");
+    write("src/base.ts", "export const base = 1;\n");
+    git("add", "-A");
+    git("commit", "-qm", "chore: init");
+    change("broad", 4, 80); // 320 linii, 4 pliki
+    change("large", 15, 60); // 900 linii, 15 plików
+    change("medium", 1, 100); // M w jednym pliku
+    change("small", 1, 10); // S, najświeższa z kandydatów
+    change("huge", 30, 60); // 1800 linii, 30 plików: ponad limit
+    change("untested", 30, 60, false); // odpada też za brak testów
+
+    const scan = json();
+    assert.deepEqual(scan.limits, { max_files: 20, max_lines: 1500 });
+    assert.deepEqual(titles(scan).slice(0, 2).sort(), ["broad", "large"]);
+    assert.deepEqual(titles(scan).slice(2), ["medium", "small"]);
+    assert.equal(scan.excluded_by_size, 1);
+    assert.match(run(), /odrzucone tylko za rozmiar.*: 1\n/);
+
+    const widened = json("--max-files", "40", "--max-lines", "3000");
+    assert.deepEqual(widened.limits, { max_files: 40, max_lines: 3000 });
+    assert.equal(widened.excluded_by_size, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // Kształt: dodane linie testów, które przypinają sposób implementacji
 // referencji (kolejność/liczba wywołań, dokładny tekst wprowadzony przez
 // zmianę, struktura DOM, snapshoty). Linie z pinu, komentarze, dane
