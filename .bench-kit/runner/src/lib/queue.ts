@@ -211,8 +211,9 @@ export function budgetState(jobs: Pick<Job, "phase" | "cost_usd" | "live" | "pai
   const settled = jobs.filter(j => j.phase !== "starting" && j.phase !== "running");
   const partials = jobs.flatMap(j => j.interruptions ?? []);
   const spent = partials.reduce((s, i) => s + (i.paid_usd ?? 0), 0) + settled.reduce((acc, j) => acc + (paid(j) ?? 0), 0);
-  const unknown = partials.some(i => i.paid_usd === null)
-    || settled.some(j => j.billing !== "subscription" && j.paid_usd === null);
+  // Interruptions exist only on subscription accounts: an unconfirmed charge
+  // stays outside the limit, like a finished subscription attempt.
+  const unknown = settled.some(j => j.billing !== "subscription" && j.paid_usd === null);
   const live = jobs
     .filter((j) => j.phase === "starting" || j.phase === "running")
     .reduce((acc, j) => acc + (paid(j.live) ?? 0), 0);

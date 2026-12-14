@@ -33,7 +33,7 @@ Still open, and only checkable with a real subscription account:
 
 - that each CLI completes its login inside a container (`bench login <cli>`) and that an attempt and a judge call then succeed;
 - that the judge flags (`claude --tools ""`, `codex --disable shell_tool`) really leave the judge without tools;
-- what an expired token and an exhausted quota look like. Quota detection is not implemented: `lib/quota.ts` only consumes a `quota` record that no adapter writes yet.
+- what an expired token and an exhausted quota look like for Codex and Claude Code. Antigravity's quota is detected since 0.46.2 (`lib/antigravity-quota.ts`, from agy 1.5.30's own `result` error and `AGY_ERROR` stderr line, observed in a real run); Codex and Claude Code still write no `quota` record.
 
 This check does not need the maintainer's accounts in particular. Any one person with each subscription runs it once, on their own machine; the login stays in a Docker volume there and nothing from it enters the repo. Until someone has, subscription support should be labelled experimental in the release notes.
 
@@ -71,7 +71,7 @@ For each of Claude Code, Codex and Antigravity:
 - Before a run, the checkpoint reports NOT READY with `Run bench login <cli>` when the login is missing or incomplete (already implemented).
 - During a run (to build in step 3; the runner does not recognise a rejected login today), an authentication failure counts as an environment failure: the breaker pauses the run, the status names the CLI and says `bench login <cli>`, then `bench run resume <id>`. No attempt is lost and no failed attempt is scored against the model.
 
-While running checks 2 and 3, record what each CLI prints for a rejected login and for an exhausted quota, so the runner can tell the two apart. Quota handling in `lib/quota.ts` exists for Codex and Claude Code; Antigravity's signal is a guess.
+While running checks 2 and 3, record what each CLI prints for a rejected login and for an exhausted quota, so the runner can tell the two apart. The queue in `lib/quota.ts` accepts all three accounts; only Antigravity has an adapter that writes the `quota` record (0.46.2).
 
 **Exit:** a short findings note per CLI, including the exact auth-failure and quota messages.
 

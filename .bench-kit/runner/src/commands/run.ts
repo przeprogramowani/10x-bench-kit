@@ -3,6 +3,7 @@ import { createInterface } from "node:readline/promises";
 import { proveTask } from "../lib/proof.ts";
 import { exclusion } from "../lib/eligibility.ts";
 import { archiveInterruption, priorInterruptions, quotaWait, Interruption } from "../lib/quota.ts";
+import { antigravityQuotaReports, formatQuotaReport, type QuotaReport } from "../lib/antigravity-quota.ts";
 import { paid, comparable } from "../lib/billing.ts";
 import { checkSubscriptions, subscriptionLoginBlockers } from "../lib/subscription.ts";
 import { requiredKeysFor, subscriptionJudge, resolveModel, checkIdentity, subscriptionBlock } from "../lib/harness.ts";
@@ -213,6 +214,18 @@ export async function runCommand(args: string[]): Promise<number> {
   }
 }
 
+/**
+ * What a preserved attempt means for the supervisor. A confirmed quota
+ * interruption of a subscription account is requeued for that account after
+ * its reset — never an exclusion, so it never trips the breaker, although
+ * attempt.json also marks it infra_failure for readers that predate quota.
+ */
+export function finishedAttemptKind(attempt: Record<string, unknown>, job: Pick<Job, "account">): "quota" | "stopped" | "excluded" | "evaluate" {
+  if (job.account && attempt.quota) return "quota";
+  if (attempt.stopped) return "stopped";
+  return exclusion(attempt) ? "excluded" : "evaluate";
+}
+
 // --- start: brakujące próby, gotowość, potwierdzenie, supervisor w tle --------------------------
 
 /** Kod wyjścia: macierz gotowa, czeka na potwierdzenie (`--confirm <kod>`). */
@@ -233,6 +246,8 @@ export interface CheckpointResult {
   budget_usd: number | null;
   subscription: boolean;
   funds: string | null;
+  /** Remaining Antigravity subscription quota per profile (`agy usage`); informational, never a blocker. */
+  quota: QuotaReport[];
   warnings: string[];
   blockers: Blocker[];
   code: string | null;
@@ -241,7 +256,7 @@ export interface CheckpointResult {
 
 export function emptyCheckpoint(): CheckpointResult {
   return { status: "not_ready", attempts: null, tasks: null, models: [], judge: null, budget_usd: null,
-    subscription: false, funds: null, warnings: [], blockers: [], code: null, run_id: null };
+    subscription: false, funds: null, quota: [], warnings: [], blockers: [], code: null, run_id: null };
 }
 
 /**
@@ -374,6 +389,9 @@ async function checkpointAndStart(root: string, opts: StartOptions, result: Chec
   for (const s of selected) say(`  ${s.id} → ${s.identity.model} (${s.identity.auth})`);
   say(`  Judge: ${judge ? judge.model + " (" + judge.mode + ")" : "off"}`);
   if (result.subscription) say("  This run will use subscription quota. Provider overage settings apply.");
+  // Informational only: a low or unreadable quota never blocks the launch.
+  result.quota = antigravityQuotaReports(engine, root, specs);
+  for (const report of result.quota) say(`  Antigravity quota — ${formatQuotaReport(report)}`);
   if (selected.some(s => s.identity.auth === "api_key"))
     say(`  API trial spend limit: ${plan.budget_usd === null ? "none" : "$" + plan.budget_usd}. Judge excluded.`);
   if (!opts.confirm) {
@@ -568,14 +586,17 @@ async function supervise(root: string, id: string): Promise<number> {
   const attemptFinished = (job: Job) => {
     const attempt = readJson(join(abs(job), "attempt.json"));
     if (!attempt) return false;
-    if (job.account && attempt.quota) {
+    if (finishedAttemptKind(attempt, job) === "quota") {
       const receipt = Interruption.parse(attempt.quota);
       if (receipt.account !== job.account) throw new Error("quota: account mismatch");
       archiveInterruption(abs(job), receipt);
       job.interruptions = priorInterruptions(abs(job));
       job.live = null;
       job.heartbeat_age_s = null;
-      setPhase(job, run.stop_reason || run.status === "cancelling" ? "cancelled" : "queued", receipt.reason);
+      // No breaker: other accounts keep running; quotaWait holds this account until the reset.
+      event({ job: job.id, event: "quota", account: receipt.account, resets: receipt.resets, interruptions: job.interruptions.length });
+      setPhase(job, run.stop_reason || run.status === "cancelling" ? "cancelled" : "queued",
+        `${receipt.reason} (${receipt.account}, reset ${receipt.resets.map(r => r ?? "nieznany").join(", ")})`);
       return true;
     }
     const metrics = readJson(join(abs(job), "metrics.json"));
@@ -593,7 +614,7 @@ async function supervise(root: string, id: string): Promise<number> {
     if (stopped) {
       // Zatrzymana na żądanie (cancel / budżet) — nie porażka próby; koszt i artefakty zostają.
       setPhase(job, "cancelled", `zatrzymana (${stopped.reason ?? "?"}) — artefakty częściowe zachowane, wyłączona z oceny`);
-    } else if (exclusion(attempt)) {
+    } else if (finishedAttemptKind(attempt, job) === "excluded") {
       const log = attempt.resource_kill ? "signal.json" : attempt.provider_error ? "agent.log" : "container.log";
       const why = `${exclusion(attempt)} — ${job.dir}/${log}`;
       setPhase(job, "failed", why);

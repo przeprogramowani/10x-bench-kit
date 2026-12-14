@@ -84,3 +84,49 @@ node -e '
   if (e.wall_duration_s > s.process_wall_s || m.tokens.input !== 42) { console.error(e, m); process.exit(1); }'
 echo "ok claude-code stopped after result"
 INNER
+
+# Antigravity quota (agy 1.5.30): an exhausted subscription ends the session
+# with an ERROR result and an AGY_ERROR line on stderr; newer agy versions may
+# send the notice as the whole reply of a successful turn. Both must reach the
+# runner as a confirmed quota interruption, read from /bench/out only.
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+for variant in error reply; do
+  out=$(mktemp -d)
+  # The attempt directory comes back as a tar stream: no bind mount, no root-owned files on the host.
+  docker run --rm --network none -i -e BENCH_SUBSCRIPTION=1 -e VARIANT="$variant" "$image" bash -se <<'INNER' | tar -x -C "$out"
+mkdir -p /bench/login/.gemini
+cat >/usr/local/bin/agy <<'MOCK'
+#!/bin/bash
+notice='Individual quota reached. Please upgrade your subscription to increase your limits.'
+echo '{"event":"init","conversation_id":"c","init":{"model":"test-model","cwd":"/workspace"}}'
+echo '{"event":"step_update","step_update":{"conversation_id":"c","step_index":0,"state":"DONE","step_type":"user_input"}}'
+if [ "$VARIANT" = reply ]; then
+  echo "{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"\\n⚠ $notice Resets in 3h6m59s.\\n\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}"
+  exit 0
+fi
+echo '{"event":"step_update","step_update":{"conversation_id":"c","step_index":1,"state":"DONE","step_type":"error_message"}}'
+echo "{\"event\":\"result\",\"result\":{\"status\":\"ERROR\",\"response\":\"\",\"error\":\"$notice Resets in 5s.\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0},\"finished_reason\":\"error\"}}"
+echo "error: $notice Resets in 5s." >&2
+echo "AGY_ERROR: {\"short_error\":\"RESOURCE_EXHAUSTED (code 429): $notice Resets in 5s.\",\"status\":\"RESOURCE_EXHAUSTED\",\"error_code\":429,\"retryable\":true}" >&2
+exit 3
+MOCK
+chmod 755 /usr/local/bin/agy
+git init -q
+git -c user.name=bench -c user.email=bench@example.org commit --allow-empty -qm start
+git rev-parse HEAD >/bench/start-sha
+echo task >/bench/prompt.md
+/bench/trial.sh 15 antigravity native test-model >&2
+tar -C /bench/out -cf - agent.log agent.stderr.log execution.json metrics.json
+INNER
+  node --experimental-strip-types --input-type=module -e '
+    const [root, out, variant] = process.argv.slice(1);
+    const { antigravityQuota } = await import(root + "/.bench-kit/runner/src/lib/antigravity-quota.ts");
+    const quota = antigravityQuota(out, Date.UTC(2026, 11, 14));
+    const expected = variant === "reply"
+      ? { source: "reply_text", reset: "2026-12-14T03:06:59.000Z" }
+      : { source: "result_error", reset: "2026-12-14T00:00:05.000Z" };
+    if (quota?.source !== expected.source || quota.resets[0] !== expected.reset) { console.error(quota); process.exit(1); }
+  ' "$root" "$out" "$variant"
+  rm -rf "$out"
+  echo "ok antigravity quota ($variant)"
+done

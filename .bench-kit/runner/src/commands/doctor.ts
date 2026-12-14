@@ -28,6 +28,7 @@ import type { BenchConfig } from "../schemas/config.ts";
 import { baseImageTag, colimaProfile, engineMemoryBytes, engineStartHint, ensureBaseImage, environmentDockerfile, sh } from "../lib/containers.ts";
 import { gitAuthArgs } from "../lib/git-auth.ts";
 import { checkSubscriptions } from "../lib/subscription.ts";
+import { antigravityQuotaReports, formatQuotaReport } from "../lib/antigravity-quota.ts";
 import { subscriptionJudge, requiredKeysFor, resolveModel } from "../lib/harness.ts";
 import { fundsVerdict, openRouterFunds, usesOpenRouter } from "../lib/funds.ts";
 
@@ -275,7 +276,11 @@ export async function doctorCommand(args: string[]): Promise<number> {
         try {
           if (!alive) throw new Error("No container engine");
           checkSubscriptions(alive, [spec]);
-          checks.push({ name: id, status: "OK", detail: "Subscription volume present. Login validity and quota unverified." });
+          // Antigravity reports its remaining quota without a conversation (`agy usage`); informational, never BRAK.
+          const quota = spec.harness === "antigravity"
+            ? opts.offline ? "Quota unverified (--offline)." : `Quota: ${formatQuotaReport(antigravityQuotaReports(alive, root, [spec])[0]!).replace(/^[^:]*: /, "")}.`
+            : "Quota unverified.";
+          checks.push({ name: id, status: "OK", detail: `Subscription volume present. Login validity unverified. ${quota}` });
         } catch (error) {
           checks.push({ name: id, status: "BRAK", detail: String(error), fix: `bench login ${spec.harness}` });
         }

@@ -87,7 +87,7 @@ export const AttemptSchema = z.object({
   /** Obraz zadania użyty w próbie (odtwarzalny z task.yaml). */
   image: z.string().min(1),
   /** null / brak = bez awarii (null zapisuje m.in. ręczna re-klasyfikacja). */
-  failure_kind: z.enum(["stopped", "signal", "provider", "harness", "container", "timeout"]).nullable().optional(),
+  failure_kind: z.enum(["quota", "stopped", "signal", "provider", "harness", "container", "timeout"]).nullable().optional(),
   idle_s: z.number().nonnegative().nullable().optional(),
   environment_id: z.string().min(1).optional(),
   /** Commit startowy workspace'u (punkt odniesienia patch.diff). */
