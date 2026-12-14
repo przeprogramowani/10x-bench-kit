@@ -6,6 +6,52 @@ porównywalności wyników — dashboard nie miesza wyników sprzed i po takim
 release. Zmiany łamiące schemat `task.yaml` lub `bench.config.yaml` zawsze
 są `[scoring-breaking]` i wymagają noty migracyjnej.
 
+## 0.48.0 — 2026-12-14
+
+**bench-analysis: widok dla zarządu jako domyślny produkt.** Neutralny:
+zmiana wyłącznie prezentacji. Bramka zaliczenia, wersja scoringu, prompt
+sędziego, rubryki i stemple ery są bez zmian. Zachowane próby i wyniki
+pozostają świeże, a JSON `summarize.mjs` dostaje tylko pola addytywne.
+
+- **Dwa widoki z jednego JSON-a.** Nowy widok dla zarządu
+  (`summarize.mjs --exec <plik.html> [--editorial <plik.json>] [--lang en|pl]`,
+  renderer `executive.mjs` w katalogu skilla) to preferowany produkt
+  analizy. Zawiera nagłówek-wniosek, policzoną linię „wynik wstępny /
+  potwierdzony”, cztery liczby na model (zaakceptowane wyniki; pokrycie
+  listy kontrolnej, tylko gdy rubryka ją deklaruje; jakość zaakceptowanej
+  pracy /100; koszt zaakceptowanego wyniku, ekwiwalent API, „nieznany”,
+  gdy próba nie zapisała kosztu, nigdy $0). Dalej są karty zadań z paskiem
+  na model, powody odrzuceń prostymi słowami, pewność, rekomendacja i
+  stopka metody. Widok szczegółowy (`--html`, wspólny szablon
+  leaderboardu) zostaje dla inżynierów i diagnozy. Oba renderują się z
+  tego samego obiektu w jednym biegu, więc ich liczby nie mogą się
+  rozjechać.
+- **Nazwy z danych, nie kody.** Nazwa modelu pochodzi z
+  `identity.underlying` (`anthropic/claude-opus-5.5` → „Claude Opus 5.5”,
+  z pisownią producentów: GPT, seria o, DeepSeek…). CLI i dostęp pochodzą
+  z prefiksu `identity.model` i `auth`. Strona nie pokazuje id profili,
+  slugów, numerów prób, p-wartości, stempli ery ani surowych linii
+  `[bench] FAIL`.
+- **Ogólny wobec rodzajów zadań.** Sekcja wymagająca danych pojawia się
+  tylko wtedy, gdy dane istnieją. Obsługuje N modeli (wybór i każdy rywal
+  z `verdict.comparisons`) oraz jeden model („zmierzony, nie ma z czym
+  porównać”). Stałe teksty w jednej tabeli: `en` (domyślny) i `pl`.
+- **Plik redakcyjny** (`EDITORIAL.md`). Wszystkie pola są opcjonalne.
+  Zawiera nagłówek, lead, tytuły i pytania zadań, nazwy modeli, nadpisania
+  etykiet, opis porażek wg zadania, nazwy sprawdzenia albo kategorii,
+  pewność, rekomendację, stopkę oraz policzone `{placeholdery}`. Liczby
+  wnosi wyłącznie JSON. Linia pewności, ostrzeżenia wstrzymujące werdykt
+  i linia ważności są zawsze policzone. Nowa twarda zasada 15: proza
+  dodaje słowa, nigdy fakty.
+- **Backlog: opcjonalne pole `Title`.** To nazwa zadania prostym językiem.
+  Razem z pierwszym zdaniem `Description` jest tytułem i pytaniem karty
+  zadania. JSON dostaje addytywne `tasks[].title`, `tasks[].question` i
+  `tasks[].class`. bench-create-task proponuje `Title` przy zleceniu.
+- SKILL.md: procedura kończy się widokiem dla zarządu (szkic pliku
+  redakcyjnego z policzonego JSON-a, pytanie o nagłówek, render, widok
+  szczegółowy w drugiej kolejności). Zasada „jednej prezentacji” opisuje
+  teraz uczciwie dwa widoki.
+
 ## 0.47.0 — 2026-12-14
 
 **bench-analysis zaczyna od pytania i renderuje to, co zadeklarowano.**

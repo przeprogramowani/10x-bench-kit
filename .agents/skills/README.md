@@ -42,8 +42,11 @@ when the step needs them:
     pass rate with interval and pass^k per task × model; class × model
     with tasks as the unit; paired comparisons by sign test; the
     resolution of the task set.
-  - Output is one HTML verdict plus a narrative. `EXPLAIN.md` diagnoses
-    a surprising result from its preserved attempt.
+  - Output is an executive page by default (`executive.mjs`, prose
+    from an editorial file per `EDITORIAL.md`), the detailed
+    leaderboard page for diagnosis, and a narrative. Both pages come
+    from the same computed JSON. `EXPLAIN.md` diagnoses a surprising
+    result from its preserved attempt.
 
 Two read-only runner views tie the cycle together. `bench backlog`
 derives each order's stage from disk (the backlog stores decisions

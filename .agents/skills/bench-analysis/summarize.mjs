@@ -21,6 +21,10 @@
  *   node summarize.mjs --root <instancja> [--judge-noise 0.1] …
  *
  *   node summarize.mjs --root <instancja> [--task <slug>] [--out <plik.json>] [--html <plik.html>]
+ *   node summarize.mjs --root <instancja> --exec <plik.html> [--editorial <plik.json>] [--lang en|pl]
+ *
+ * --exec to widok dla zarządu (executive.mjs, EDITORIAL.md), --html to widok
+ * szczegółowy (wspólny szablon leaderboardu). Oba z tego samego JSON-a.
  *
  * Nagłówek strony jest treścią redakcyjną, nie wynikiem — ustawia się go
  * flagami --title / --lede / --eyebrow. Bez nich strona bierze neutralne
@@ -35,6 +39,7 @@ import {
   guardReason, pairedComparisons, pairedScores, parseBacklogMeta, passHatK, plural, QUALITY_CRITERIA, resolvableGap, rubricDeclarations,
   tasksNeeded, verdictNarrative,
 } from "./analytics.mjs";
+import { editorialProblems, firstSentence, renderExecutive, STRINGS } from "./executive.mjs";
 
 const argv = process.argv.slice(2);
 const arg = (name, fallback = null) => {
@@ -46,6 +51,30 @@ const root = arg("--root", process.cwd());
 const onlyTask = arg("--task");
 const outPath = arg("--out");
 const htmlPath = arg("--html");
+// Widok dla zarządu (domyślny produkt skilla): treść redakcyjna z pliku
+// (EDITORIAL.md), liczby wyłącznie z tego JSON-a; język stałych tekstów.
+const execPath = arg("--exec");
+const editorialPath = arg("--editorial");
+const execLang = arg("--lang", "en");
+if (execPath && !STRINGS[execLang]) {
+  console.error(`error: --lang ${execLang} — znane języki: ${Object.keys(STRINGS).join(", ")}`);
+  process.exit(2);
+}
+let editorial = {};
+if (editorialPath) {
+  try {
+    editorial = JSON.parse(readFileSync(editorialPath, "utf8"));
+  } catch (e) {
+    console.error(`error: --editorial ${editorialPath}: ${e.message}`);
+    process.exit(2);
+  }
+  const problems = editorialProblems(editorial);
+  if (problems.some((p) => p.startsWith("the editorial file must"))) {
+    console.error(`error: --editorial ${editorialPath}: ${problems.join("; ")}`);
+    process.exit(2);
+  }
+  for (const p of problems) console.error(`warning: --editorial ${editorialPath}: ${p}`);
+}
 const headTitle = arg("--title");
 const headLede = arg("--lede");
 const headEyebrow = arg("--eyebrow");
@@ -824,6 +853,11 @@ for (const task of new Set([...dirs(resultsRoot), ...dirs(attemptsRoot).filter(t
 
   tasks.push({
     task,
+    // Dla człowieka: nazwa i pytanie zadania z backlogu (Title, pierwsze zdanie
+    // Description) oraz klasa — widok dla zarządu nie pokazuje slugów.
+    title: backlogMeta.get(task)?.title ?? null,
+    question: firstSentence(backlogMeta.get(task)?.description ?? null),
+    class: backlogMeta.get(task)?.class ?? null,
     reference: { sha: reference.sha, prod_lines: reference.prod_lines ?? null, test_lines: reference.test_lines ?? null, prod_files: reference.prod_files ?? null, reason: reference.reason ?? null, kind: reference.kind, code_metrics: reference.code_metrics },
     site_rows: siteRows,
     site_stamps: rawStamps,
@@ -1221,8 +1255,15 @@ const json = JSON.stringify(out, null, 2);
 if (outPath) {
   writeFileSync(outPath, json + "\n");
   console.error(`bench-analysis: ${tasks.length} zadań, ${[...eras].length} er(y) → ${outPath}`);
-} else if (!htmlPath) {
+} else if (!htmlPath && !execPath) {
   process.stdout.write(json + "\n");
+}
+
+// Widok dla zarządu — z TEGO SAMEGO obiektu co JSON i strona szczegółowa,
+// więc liczby obu widoków nie mogą się rozjechać.
+if (execPath) {
+  writeFileSync(execPath, renderExecutive(out, editorial, { lang: execLang }));
+  console.error(`bench-analysis: widok dla zarządu → ${execPath}`);
 }
 
 // Jedna samowystarczalna strona — bez bundlera, bez sieci, jak leaderboard kitu.

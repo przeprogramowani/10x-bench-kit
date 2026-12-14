@@ -3,7 +3,7 @@
 //   node --experimental-strip-types --test .github/tests/units.test.mjs
 // (wymaga `npm ci --prefix .bench-kit/runner` — zod/yaml).
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -135,7 +135,7 @@ test("analytics: parser backlogu zgodny z runnerem (pierwsze wystąpienie, konty
     "## a\n- **Class**: feature\n- **Class**: anchor\n- **Human time**: ~45-60 min (estimated)\n\n" +
       "## b\n- **Class**:\n  bugfix — scoped\n\n## c\n- **Time limit**: 30 min\n",
   );
-  const none = { decision: null, reference_kind: null };
+  const none = { decision: null, reference_kind: null, title: null, description: null };
   assert.deepEqual(meta.get("a"), { class: "feature", reference: null, ...none });
   assert.deepEqual(meta.get("b"), { class: "bugfix", reference: null, ...none });
   assert.deepEqual(meta.get("c"), { class: null, reference: null, ...none });
@@ -1927,6 +1927,7 @@ function analysisInstance(tasks, { template = true } = {}) {
       refSha = execFileSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
     }
     backlog += `## ${t.name}\n\n- **Status**: pending\n- **Class**: ${t.class}\n` +
+      (t.title ? `- **Title**: ${t.title}\n` : "") + (t.description ? `- **Description**: ${t.description}\n` : "") +
       (t.decision ? `- **Decision**: ${t.decision}\n` : "") +
       (refSha ? `- **Reference**: ${refSha}\n` : `- **Reference**: ${"b".repeat(40)}\n`) +
       (t.referenceKind ? `- **Reference kind**: ${t.referenceKind}\n` : "") + "\n";
@@ -1955,7 +1956,8 @@ function analysisInstance(tasks, { template = true } = {}) {
       const total = 0.4 * guard + 0.6 * tr.judge;
       writeFileSync(join(res, "result.json"), JSON.stringify({
         task: t.name, model: tr.model, trial: tr.trial, scores: { static: null, tests: guard, e2e: null, judge: tr.judge },
-        total, passed: guard === 1 && tr.judge >= 0.7, cost_usd: tr.cost ?? 0.5, cost_source: "config", duration_s: 60,
+        total, passed: guard === 1 && tr.judge >= 0.7, cost_usd: tr.cost ?? 0.5, cost_source: tr.costSource === undefined ? "config" : tr.costSource, duration_s: 60,
+        ...(tr.identity ? { identity: tr.identity, billing: tr.identity.auth === "subscription" ? "subscription" : "api" } : {}),
         tokens: { input: 1, output: 1 }, stamps: STAMPS(t.name, rubric),
       }));
       const criteria = Object.fromEntries(Object.keys(weights).map((k) => [k, { score: tr.criteria?.[k] ?? tr.judge, justification: `${k} note` }]));
@@ -2241,4 +2243,138 @@ test("bench-analysis: zgodność wstecz — instancja bez deklaracji daje wszyst
   assert.equal(after.verdict.question.text, null);
   assert.match(after.verdict.narrative[0], /nie zadeklarowane/);
   assert.equal(after.failures.list[0].category, "substance");
+});
+
+// ---------------------------------------------------------------------------
+// bench-analysis: executive view (executive.mjs, summarize.mjs --exec)
+// ---------------------------------------------------------------------------
+
+const ID = {
+  "model-a": { model: "claude-code:claude-opus-5-5", auth: "subscription", underlying: "anthropic/claude-opus-5.5" },
+  "model-b": { model: "codex:gpt-6.1-sol", auth: "api_key", underlying: "openai/gpt-6.1-sol" },
+  "model-c": { model: "antigravity:gemini-4-neon", auth: "subscription", underlying: "google/gemini-4-neon" },
+};
+const withIdentity = (task) => ({ ...task, trials: task.trials.map((tr) => ({ ...tr, identity: ID[tr.model] })) });
+/** Renders the executive page for an analysis instance; returns { html, text }. */
+function execPage(root, ...args) {
+  const out = join(root, "exec.html");
+  execFileSync(process.execPath, [ANALYSIS, "--root", root, "--exec", out, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  const html = readFileSync(out, "utf8");
+  const text = html.replace(/<style>[\s\S]*?<\/style>/, "").replace(/<[^>]+>/g, " ").replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&amp;/g, "&").replace(/\s+/g, " ");
+  return { html, text };
+}
+const assertNoCodes = (html, codes) => {
+  for (const c of codes) assert.ok(!html.includes(c), `the executive page leaks "${c}"`);
+  assert.ok(!/\[bench\]|FAIL |\d\.\d{3}/.test(html.replace(/<style>[\s\S]*?<\/style>/, "")), "raw guard lines or 3-decimal scores on the executive page");
+};
+
+test("executive: display names from identity — vendor casing, CLI and access", async () => {
+  const { prettyModel, accessOf, humanizeSlug, firstSentence } = await skill("bench-analysis/executive.mjs");
+  assert.equal(prettyModel("anthropic/claude-opus-5.5"), "Claude Opus 5.5");
+  assert.equal(prettyModel("claude-code:claude-opus-5-5"), "Claude Opus 5.5");
+  assert.equal(prettyModel("google/gemini-4-neon"), "Gemini 4 Neon");
+  assert.equal(prettyModel("openrouter/openai/gpt-6.1-sol"), "GPT-6.1 Sol");
+  assert.equal(prettyModel("openai/gpt-4o"), "GPT-4o");
+  assert.equal(prettyModel("openai/gpt-5-1-codex"), "GPT-5.1 Codex");
+  assert.equal(prettyModel("openai/o4-mini"), "o4-mini");
+  assert.equal(prettyModel("anthropic/claude-sonnet-4-20250514"), "Claude Sonnet 4");
+  assert.equal(prettyModel("deepseek/deepseek-r1:free"), "DeepSeek R1");
+  assert.equal(prettyModel("meta-llama/llama-3-1-70b-instruct"), "Llama 3.1 70b Instruct");
+  assert.equal(prettyModel("z-ai/glm-4.6"), "GLM 4.6");
+  assert.deepEqual(accessOf(ID["model-a"]), { cli: "Claude Code", auth: "subscription" });
+  assert.deepEqual(accessOf(ID["model-b"]), { cli: "Codex", auth: "api_key" });
+  assert.deepEqual(accessOf(null, "openrouter/anthropic/claude-haiku-4.5"), { cli: null, auth: "api_key" });
+  assert.equal(humanizeSlug("fix-rounding"), "Fix rounding");
+  assert.equal(firstSentence("Rounding is off by one cent. Fix it in `src/money.ts`."), "Rounding is off by one cent.");
+  assert.equal(firstSentence(null), null);
+});
+
+test("executive: code task without a checklist — names, backlog Title, no checklist figure, change size, no codes", () => {
+  const root = analysisInstance([withIdentity(codeTask({ title: "Rounding of invoice totals", description: "Invoice totals round the wrong way. Fix the rounding." }))], { template: false });
+  const { html, text } = execPage(root);
+  assertNoCodes(html, ["model-a", "model-b", "fix-rounding", "claude-code:", "codex:"]);
+  assert.match(text, /Claude Opus 5\.5/);
+  assert.match(text, /GPT-6\.1 Sol/);
+  assert.match(text, /Rounding of invoice totals/);
+  assert.match(text, /Invoice totals round the wrong way\./);
+  assert.doesNotMatch(text, /checklist/i);
+  assert.match(text, /Accepted results/);
+  assert.match(text, /× the size of the team's own/, "code reference → change size");
+  assert.match(text, /Claude Code, subscription/);
+  assert.match(text, /the work itself fell short: the judge scored it 50, below the bar of 70/);
+  assert.match(text, /This holds for these model versions/);
+});
+
+test("executive: research task with a checklist — checklist figure and per-task coverage, no change size, editorial overrides", () => {
+  const root = analysisInstance([withIdentity(researchTask())], { template: false });
+  const { html, text } = execPage(root);
+  assertNoCodes(html, ["model-a", "model-b", "research-auth"]);
+  assert.match(text, /Checklist items covered/);
+  assert.match(text, /of checklist items/);
+  assert.doesNotMatch(text, /size of the team's own/);
+  assert.match(text, /Research auth/, "no Title, no editorial → humanized slug");
+  assert.match(text, /missed a stated requirement \(the automatic “anchors” check failed\), although the judge scored the work 95/);
+
+  const ed = join(root, "edit.json");
+  writeFileSync(ed, JSON.stringify({
+    headline: "A <b>bold</b> claim", models: { "model-b": "Contender" },
+    tasks: { "research-auth": { title: "Who may see what", ask: "How is access decided?" } },
+    labels: { "fig.checklist": "Key findings found", "bar.checklist": "{pct} of key findings" },
+    failure_text: { anchors: "shortened file paths; the work itself scored {judge}" },
+    recommendation: ["Pick {pick}, provisionally."], nonsense: 1,
+  }));
+  const r = spawnSync(process.execPath, [ANALYSIS, "--root", root, "--exec", join(root, "e2.html"), "--editorial", ed], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, "");
+  assert.match(r.stderr, /unknown key "nonsense"/, "a misspelt editorial key is reported, not dropped silently");
+  const html2 = readFileSync(join(root, "e2.html"), "utf8");
+  assert.match(html2, /A &lt;b&gt;bold&lt;\/b&gt; claim/, "editorial values are escaped");
+  assert.match(html2, /Contender/);
+  assert.match(html2, /Who may see what/);
+  assert.match(html2, /How is access decided\?/);
+  assert.match(html2, /Key findings found/);
+  assert.match(html2, /of key findings/);
+  assert.match(html2, /shortened file paths; the work itself scored 95/);
+  assert.match(html2, /Provisional result|Confirmed result|No result yet/, "the confidence line is computed, never editorial");
+  assert.match(html2, /This holds for these model versions/, "expiry stays");
+});
+
+test("executive: three models — the pick and every rival from verdict.comparisons", () => {
+  const task = codeTask({
+    trials: [
+      ...[1, 2, 3].map((n) => ({ model: "model-a", trial: n, judge: 0.9, cost: 1 })),
+      ...[1, 2, 3].map((n) => ({ model: "model-b", trial: n, judge: 0.88, cost: 0.4 })),
+      ...[1, 2, 3].map((n) => ({ model: "model-c", trial: n, judge: n === 1 ? 0.5 : 0.85, cost: 0.2 })),
+    ],
+  });
+  const root = analysisInstance([withIdentity(task)], { template: false });
+  const summary = summarizeJson(ANALYSIS, root);
+  assert.equal(summary.verdict.comparisons.length, 2);
+  const { html, text } = execPage(root);
+  assertNoCodes(html, ["model-a", "model-b", "model-c", "fix-rounding"]);
+  for (const n of ["Claude Opus 5.5", "GPT-6.1 Sol", "Gemini 4 Neon"]) assert.match(text, new RegExp(`${n.replace(".", "\\.")}`));
+  const pick = { "model-a": "Claude Opus 5.5", "model-b": "GPT-6.1 Sol", "model-c": "Gemini 4 Neon" }[summary.verdict.answer.pick];
+  assert.match(html, new RegExp(`<div class="val pick"><b>[^<]+</b><span>${pick.replace(".", "\\.")}</span>`));
+  assert.equal((text.match(/came out ahead of/g) ?? []).length, 2, "one reliability line per rival");
+  assert.match(text, /over (Claude Opus 5\.5|GPT-6\.1 Sol|Gemini 4 Neon) and (Claude Opus 5\.5|GPT-6\.1 Sol|Gemini 4 Neon)/);
+});
+
+test("executive: a single model — measured, nothing to compare; unknown cost is 'unknown', never $0; Polish", () => {
+  const task = codeTask({ trials: [1, 2, 3].map((n) => ({ model: "model-c", trial: n, judge: 0.9, cost: 0, costSource: null })) });
+  const root = analysisInstance([withIdentity(task)], { template: false });
+  const { html, text } = execPage(root);
+  assertNoCodes(html, ["model-c", "fix-rounding"]);
+  assert.match(text, /Gemini 4 Neon: measured on 1 task/);
+  assert.match(text, /One model measured/);
+  assert.match(text, /nothing to compare it with yet/);
+  assert.match(text, /Measure at least one alternative/);
+  assert.doesNotMatch(text, /provisional pick|came out ahead/);
+  assert.match(text, /Cost per accepted result unknown Gemini 4 Neon/);
+  assert.doesNotMatch(text, /\$0/);
+  assert.doesNotMatch(html, /class="val pick"/);
+  const pl = execPage(root, "--lang", "pl");
+  assert.match(pl.html, /<html lang="pl">/);
+  assert.match(pl.text, /Koszt zaakceptowanego wyniku nieznany/);
+  assert.match(pl.text, /Zmierzono jeden model/);
+  assert.throws(() => execFileSync(process.execPath, [ANALYSIS, "--root", root, "--exec", join(root, "x.html"), "--lang", "de"], { stdio: "pipe" }));
 });

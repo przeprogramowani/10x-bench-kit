@@ -3,7 +3,8 @@
 One entry per accepted change. The runner doesn't score it; `bench
 backlog` reads it to derive each order's stage, and bench-analysis
 reads Class, Decision (the question its verdict answers first),
-Reference and Reference kind.
+Reference, Reference kind, and Title plus the first sentence of
+Description (the task's name and question on its executive page).
 
 **Status** is only a decision: `pending` (the order stands) or
 `dropped` (with a one-sentence reason; entries are never deleted).
@@ -26,6 +27,9 @@ dropped. Progress comes from `bench backlog`.
 ## <task-name>
 
 - **Status**: pending
+- **Title**: <optional: the task's name in plain language, for a reader
+  outside engineering, e.g. "Rounding of invoice totals"; without it
+  the executive page shows the humanized entry name>
 - **Added**: <YYYY-MM-DD>
 - **Source**: pr <reference-sha> (#<PR number>)
 - **Decision**: <the routing question the result settles, e.g. "can
@@ -39,7 +43,8 @@ dropped. Progress comes from `bench backlog`.
 - **Evaluation axis**: <do's and don'ts from the PR description and
   review comments; becomes the rubric>
 - **Description**: <2–6 sentences of intent, nothing from the diff
-  beyond Coupled names>
+  beyond Coupled names; open with the problem or question in one plain
+  sentence — the executive page quotes that first sentence>
 - **Pin**: <full SHA, the change's parent>
 - **Reference**: <full SHA of the change, never shown to the agent>
 - **Reference kind**: <optional: `code` (default when absent: the

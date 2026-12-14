@@ -16,9 +16,12 @@ description: >-
   tasks (sign test) for pass rate and for quality, defects the tests
   missed, and how big a difference the task set can resolve. Leads with
   the question being decided (backlog Decision), a provisional verdict
-  with its confidence and what would overturn it; renders a one-page
-  HTML verdict and a short narrative; explains surprising results from
-  preserved attempts (EXPLAIN.md). Use after bench-evaluate, when a new
+  with its confidence and what would overturn it; renders by default an
+  executive page (plain model and task names, four key figures, task
+  cards, rejections in plain words, certainty, recommendation; prose
+  from an editorial file drafted from the computed JSON, EDITORIAL.md),
+  with the detailed leaderboard page second, for diagnosis; explains
+  surprising results from preserved attempts (EXPLAIN.md). Use after bench-evaluate, when a new
   model is compared with the incumbent, or when the user asks "analyse
   the results / summarize / what do we use / why did X fail".
 ---
@@ -192,6 +195,17 @@ declarations of the base image plus the `environment/` hash):
     The reason is the guard's own `[bench] FAIL <check>: …` line, or
     the lowest judge criterion. Never report a bare "FAIL 0.78". Say
     which category it was, next to the judge's score.
+15. **Prose adds words, never facts.** The executive page's numbers,
+    names and comparisons are computed; the editorial file
+    (EDITORIAL.md) adds only prose, and you write it from the computed
+    JSON: a number in it is a `{placeholder}` or a figure read from the
+    JSON, a failure is the record's own reason in plain words, a
+    provisional pick reads as provisional and a tie as a tie. The page
+    names products and models, not bench codes: no profile ids, task
+    slugs, trial numbers, p-values, era stamps or raw guard lines. If
+    the prettified name or the backlog title is wrong, fix it in the
+    editorial file, not by putting the code back.
+
 14. **A checklist is an observation, not a score.** When a rubric
     declares `checklist`, `tasks[].checklist` holds the items ×
     attempts matrix, per-model hit rates and `consistent_misses` (an
@@ -204,14 +218,23 @@ declarations of the base image plus the `environment/` hash):
 From the instance root, with this skill's directory as `<skill>`:
 
 ```bash
-node <skill>/summarize.mjs --root . --html summary.html   # page
 node <skill>/summarize.mjs --root . --out summary.json    # data
+node <skill>/summarize.mjs --root . --exec decision.html \
+  --editorial editorial.json [--lang en|pl]               # executive page (default deliverable)
+node <skill>/summarize.mjs --root . --html summary.html   # detailed page (diagnosis)
 node <skill>/summarize.mjs --root . --task <slug>         # one task
 
-# header — editorial, asked for, never invented silently
+# detailed page header — editorial, asked for, never invented silently
 node <skill>/summarize.mjs --root . --html summary.html \
   --eyebrow "<kicker>" --title "<title>" --lede "<one or two sentences>"
 ```
+
+`--exec <file>` writes the executive page; `--editorial <file.json>`
+supplies its prose (EDITORIAL.md: every field optional, unknown keys
+warned about); `--lang en|pl` picks the language of its fixed strings
+(default `en`; the editorial prose is whatever you write). The flags
+combine with `--out` and `--html` in one run, so all outputs come from
+one computation.
 
 `--question "<text>"` sets the question the verdict answers (default:
 the backlog's `Decision` of the tasks in scope; several different
@@ -239,16 +262,41 @@ columns empty) — so it works on a fresh
 clone, without `workspace/`. It writes nothing
 except the files you name.
 
-**There is one presentation in this kit, and it is the leaderboard
-template** (`.bench-kit/runner/assets/leaderboard/`: `template.html` +
-`style.css` + `app.js`). This skill does not ship its own HTML — it
-feeds the shared template, so `--html` here and `bench leaderboard`
-produce the same page, with the same labels, the same tooltips and the
-same verdict banner. Two templates over one `results/` tree always end
-up disagreeing; one template cannot. The output is a single
-self-contained file (no bundler, no network, assets inlined). Changing
-the presentation therefore means editing those three shared files, and
-it changes both surfaces at once — which is the point.
+**There are two views, both rendered from the same computed JSON in
+the same run, so their numbers cannot disagree:**
+
+- **Executive** (`--exec`, `executive.mjs` in this skill's directory):
+  the preferred view and the default deliverable, for the person who
+  decides. A kicker, the finding as a headline, a short lede, the
+  computed provisional/confirmed line, four key figures per model
+  (accepted results; checklist items covered, only when a rubric
+  declares a checklist; quality of accepted work /100; cost per
+  accepted result, API-equivalent, "unknown" when a run recorded no
+  cost), task cards with a bar per model, why results were rejected
+  in plain words, how certain this is, a recommendation and a one-line
+  method footer. Model names come from the attempts' recorded identity
+  (`identity.underlying`, CLI and access from `identity.model` and
+  `auth`), task titles from the backlog's `Title` and the first
+  sentence of `Description`, failure wording from the failure category
+  and the guard's check name. Generic over task kinds: a section that
+  needs data appears only when the data exists (the checklist figure
+  and per-task coverage with a checklist, change size with a code
+  reference). One model alone renders a "measured, nothing to compare"
+  page. The executive page exists only here, because only this skill
+  computes the verdict it presents.
+- **Detailed** (`--html`): the leaderboard template
+  (`.bench-kit/runner/assets/leaderboard/`: `template.html` +
+  `style.css` + `app.js`), for engineers and diagnosis: profile ids,
+  per-task tables, gates and criteria, checklist heatmaps, eras,
+  health. This skill does not ship its own copy — it feeds the shared
+  template, so `--html` here and `bench leaderboard` produce the same
+  page, with the same labels, the same tooltips and the same verdict
+  banner. Changing it means editing those three shared files, and it
+  changes both surfaces at once — which is the point.
+
+Both outputs are single self-contained files (no bundler, assets
+inlined, values escaped); the executive page's only external resource
+is the Libre Franklin web font, with a system-font fallback.
 
 Each task section carries a **"Jak oceniane jest to zadanie"** card:
 the gates (guards with weight > 0 — every one must pass) and the judge's
@@ -345,15 +393,33 @@ would resolve it. `cheapest_in_tie` is context only.
 
 Class comes from `tasks/backlog.md`.
 
-### 3. Ask for the header
+### 3. Draft the editorial file
 
-Before rendering, ask the user what the page should be called and what
-the opening line should say — one AskUserQuestion with a couple of
-concrete options plus your own recommendation, not a blank prompt. The
-masthead is the only editorial surface on the page: everything below it
-is computed, so this is where the report says who it is for.
+The executive page is the deliverable; its prose is yours to draft,
+in a file next to the page (`editorial.json`, schema and rules in
+[EDITORIAL.md](EDITORIAL.md)). Draft it from the JSON of step 2 only
+(hard rule 15):
 
-Three rules for what you propose:
+- `headline` — the answer of `verdict.answer` as a finding, in the
+  reader's words; `lede` — what was asked and what came out, two or
+  three sentences;
+- `tasks` — a plain title and the question, where the backlog has no
+  `Title` or its `Description` does not open with a readable sentence;
+- `labels` — the checklist figure named for this kind of work ("Key
+  findings found" for research), only when a checklist exists;
+- `failure_text` — the requirement or the error in plain words, from
+  `failures.list[].reason`, with `{judge}` for the score;
+- `certainty` and `recommendation` — only when the computed lines would
+  read worse; same substance, never stronger;
+- `models` — only when a prettified name is wrong.
+
+Then ask the user about the headline in one AskUserQuestion: your
+draft plus one or two alternatives, not a blank prompt. They decide what
+the page leads with; everything else on it is computed or follows from
+the JSON. If the user does not care, keep your draft.
+
+Three rules for the headline and lede you propose (they apply to the
+detailed page's `--title` / `--lede` too):
 
 - **Not the scoring mechanics.** "Reliability first, price second" is
   already spelled out in the "how to read this" section and in the
@@ -373,13 +439,21 @@ Three rules for what you propose:
 If the user does not care, take the template's defaults and move on;
 this is a question, not a gate.
 
-### 4. Render
+### 4. Render — executive first, detailed second
 
-Produce the page with `--html`, passing the header flags from step 3.
-It leads with the question and the verdict block (answer, comparisons,
-failures, confidence, what would overturn it, blocking warnings and
-notes), then the tables, the failures section, and per task the
-checklist heatmap when the rubric declares one.
+Render the executive page with `--exec <page.html> --editorial
+editorial.json` (`--lang pl` when the reader works in Polish) and show
+it first. Read the page text back before presenting it: no profile id,
+slug or raw guard line may be left, and every number in the prose must
+match a figure on the page.
+
+Then offer the detailed page (`--html`, with the header flags of
+step 3) for diagnosis: it leads with the question and the verdict block
+(answer, comparisons, failures, confidence, what would overturn it,
+blocking warnings and notes), then the tables, the failures section,
+and per task the checklist heatmap when the rubric declares one. It is
+the engineers' view; render it when asked, or alongside when the user
+is the one who diagnoses.
 
 ### 5. Write the narrative
 
@@ -421,10 +495,13 @@ say. Keep it to a few lines and include, when true:
 
 ### 6. Hand over
 
-The page and JSON are artifacts in the working tree, not results.
-They are safe to regenerate at any time and safe to delete —
-`results/` is the source of truth, and committing the rendered page is
-the user's choice.
+The pages, the JSON and the editorial file are artifacts in the
+working tree, not results. They are safe to regenerate at any time and
+safe to delete — `results/` is the source of truth, and committing the
+rendered pages (or keeping the editorial file to re-render after the
+next run) is the user's choice. An editorial file written for one run
+goes stale with the next: re-check its prose against the new JSON
+before re-rendering.
 
 ## What this skill is not
 
@@ -440,7 +517,9 @@ the user's choice.
 ## Closing message
 
 End with: the decision in one line (with the axis that decided it),
-the path to the rendered page, the trial counts it rests on, the gaps
+the path to the executive page (and to the editorial file, so the user
+can edit the wording and re-render), the offer of the detailed page,
+the trial counts it rests on, the gaps
 (unmeasured cells, eras, rubrics without the quality block), and one
 next step — more trials where they are cheap, a new task class to widen
 the conclusion, or nothing, because the decision is made.
