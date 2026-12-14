@@ -1685,19 +1685,19 @@ test("antigravity quota: the CLI's error result and AGY_ERROR line confirm an ex
   const { detectAntigravityQuota } = await lib("antigravity-quota.ts");
   const { Interruption } = await lib("quota.ts");
   const now = Date.UTC(2026, 11, 14, 14, 3, 49);
-  const atStart = detectAntigravityQuota(agyFixture("quota-at-start.agent.log"), agyFixture("quota-at-start.agent.stderr.log"), now);
+  const atStart = detectAntigravityQuota(agyFixture("quota-at-start.agent.jsonl"), agyFixture("quota-at-start.stderr.txt"), now);
   assert.equal(atStart.source, "result_error");
   assert.match(atStart.notice, /Individual quota reached/);
   assert.deepEqual(atStart.resets, ["2026-12-14T14:03:54.000Z"]);
   // The receipt the attempt writes passes the queue's contract.
   assert.equal(Interruption.safeParse({ execution: crypto.randomUUID(), account: "antigravity", reason: "quota_exhausted",
     resets: atStart.resets, duration_s: 3, paid_usd: null }).success, true);
-  const mid = detectAntigravityQuota(agyFixture("quota-mid-session.agent.log"), agyFixture("quota-mid-session.agent.stderr.log"), now);
+  const mid = detectAntigravityQuota(agyFixture("quota-mid-session.agent.jsonl"), agyFixture("quota-mid-session.stderr.txt"), now);
   assert.deepEqual(mid.resets, ["2026-12-14T14:04:03.000Z"]);
   // Either source alone is enough: the result's error field, or agy's own stderr record.
-  assert.ok(detectAntigravityQuota(agyFixture("quota-at-start.agent.log"), "", now));
+  assert.ok(detectAntigravityQuota(agyFixture("quota-at-start.agent.jsonl"), "", now));
   const bare = agyResult({ status: "ERROR", response: "", error: "" });
-  assert.ok(detectAntigravityQuota(bare, agyFixture("quota-at-start.agent.stderr.log"), now));
+  assert.ok(detectAntigravityQuota(bare, agyFixture("quota-at-start.stderr.txt"), now));
   // Notice without a readable reset: confirmed, but the reset is unknown (manual resume).
   assert.deepEqual(detectAntigravityQuota(agyResult({ status: "ERROR", error: NOTICE }), "", now).resets, [null]);
   // A generic 429 / RESOURCE_EXHAUSTED without agy's quota notice is not a quota (a short rate limit).
@@ -1706,7 +1706,7 @@ test("antigravity quota: the CLI's error result and AGY_ERROR line confirm an ex
   assert.equal(detectAntigravityQuota(agyResult({ status: "ERROR", error: "HTTP 429 Too Many Requests" }), "", now), null);
   assert.equal(detectAntigravityQuota(agyResult({ status: "ERROR", error: "authentication failed or timed out" }), "", now), null);
   // No final result at all (crash, timeout): nothing to confirm.
-  assert.equal(detectAntigravityQuota("", agyFixture("quota-at-start.agent.stderr.log"), now), null);
+  assert.equal(detectAntigravityQuota("", agyFixture("quota-at-start.stderr.txt"), now), null);
 });
 
 test("antigravity quota: a reply that is only the notice counts, a reply that mentions quotas does not", async () => {
@@ -1728,10 +1728,10 @@ test("antigravity quota: a reply that is only the notice counts, a reply that me
     "Done. Handled HTTP 429 / RESOURCE_EXHAUSTED with exponential backoff.",
   ]) assert.equal(detectAntigravityQuota(agyResult({ status: "SUCCESS", response }), "", now), null, response);
   // Real research session (trimmed) whose reply discusses 429 handling and RESOURCE_EXHAUSTED.
-  const research = agyFixture("research-mentions-429.agent.log");
+  const research = agyFixture("research-mentions-429.agent.jsonl");
   assert.match(research, /429/);
   assert.equal(detectAntigravityQuota(research, "", now), null);
-  assert.equal(detectAntigravityQuota(research, agyFixture("quota-at-start.agent.stderr.log"), now), null);
+  assert.equal(detectAntigravityQuota(research, agyFixture("quota-at-start.stderr.txt"), now), null);
 });
 
 test("antigravity quota: a confirmed interruption waits for its own account, never trips the breaker", async () => {
@@ -1835,8 +1835,8 @@ case "$*" in
   *trial.sh*)
     out=$(printf '%s\\n' "$@" | sed -n 's|:/bench/out$||p')
     echo run >> '${runs}'
-    cp '${join(AGY, "quota-at-start.agent.log")}' "$out/agent.log"
-    cp '${join(AGY, "quota-at-start.agent.stderr.log")}' "$out/agent.stderr.log"
+    cp '${join(AGY, "quota-at-start.agent.jsonl")}' "$out/agent.log"
+    cp '${join(AGY, "quota-at-start.stderr.txt")}' "$out/agent.stderr.log"
     : > "$out/patch.diff"
     echo '{"duration_s":3,"cost_usd":null,"cost_source":null,"tokens":{"input":0,"output":0,"cache_read":0,"reasoning":0},"turn_failed":"ERROR"}' > "$out/metrics.json"
     echo '{"agent_exit":3,"timed_out":false,"wall_duration_s":3}' > "$out/execution.json"

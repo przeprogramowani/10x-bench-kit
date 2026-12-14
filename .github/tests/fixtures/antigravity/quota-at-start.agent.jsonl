@@ -1,0 +1,4 @@
+{"event":"init","conversation_id":"330cf929-2952-41b9-948a-b09760f474a3","init":{"model":"gemini-4-neon","cwd":"/workspace","tools":["ask_custom_permission","ask_permission","ask_question"],"permission_mode":"always-proceed"}}
+{"event":"step_update","step_update":{"conversation_id":"330cf929-2952-41b9-948a-b09760f474a3","step_index":0,"state":"DONE","step_type":"user_input"}}
+{"event":"step_update","step_update":{"conversation_id":"330cf929-2952-41b9-948a-b09760f474a3","step_index":1,"state":"DONE","step_type":"error_message"}}
+{"event":"result","result":{"conversation_id":"330cf929-2952-41b9-948a-b09760f474a3","status":"ERROR","response":"","error":"Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5s.","duration_seconds":0,"num_turns":1,"usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":0},"finished_reason":"error"}}
