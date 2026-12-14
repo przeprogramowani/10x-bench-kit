@@ -1477,3 +1477,170 @@ test("attempt: a rejected login is an environment failure that names the fix", a
   assert.equal(detectAuthFailure(trial(chatter), sub("claude-code:claude-sonnet-5")), null);
   assert.equal(detectHarnessFailure(trial(claude), { agent_exit: 0, timed_out: false }, sub("claude-code:claude-sonnet-5")), null);
 });
+
+// --- Harness, który nie schodzi po zdarzeniu końcowym (Claude Code 2.1.302 z subagentami w tle) ---
+
+const ccLine = (event) => JSON.stringify(event);
+/** Strumień jak w obserwowanej próbie: subagenci w tle zakończeni, potem kilka `result` z rzędu. */
+const ccFinished = (last = { type: "result", subtype: "success", is_error: false, duration_ms: 157692, num_turns: 16, total_cost_usd: 6.65 }) =>
+  [
+    ccLine({ type: "system", subtype: "init" }),
+    ccLine({ type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "a1" }] }),
+    ccLine({ type: "system", subtype: "task_started", task_id: "a1" }),
+    ccLine({ type: "assistant", message: { content: [{ type: "text", text: "pracuję" }] } }),
+    ccLine({ type: "system", subtype: "task_notification", task_id: "a1", status: "completed" }),
+    ccLine({ type: "system", subtype: "background_tasks_changed", tasks: [] }),
+    ccLine({ type: "result", subtype: "success", is_error: false, duration_ms: 47944, result_index: 0 }),
+    ccLine({ ...last, result_index: 1 }),
+  ].join("\n") + "\n";
+
+test("session-end: zdarzenie końcowe jako ostatnie zdarzenie strumienia", async () => {
+  const { finalEvent } = await import(join(ROOT, ".bench-kit", "docker", "session-end.mjs"));
+  assert.deepEqual(finalEvent("claude-code", ccFinished()), { harness: "claude-code", subtype: "success", is_error: false, duration_s: 157.7 });
+  // Wynik z błędem to też koniec sesji — ale z błędem.
+  assert.equal(finalEvent("claude-code", ccFinished({ type: "result", subtype: "error_during_execution", is_error: true })).is_error, true);
+  // Po wyniku coś jeszcze się dzieje → sesja trwa.
+  assert.equal(finalEvent("claude-code", ccFinished() + ccLine({ type: "assistant", message: { content: [] } })), null);
+  // Zadanie w tle w toku: lista niepusta albo task_started bez task_notification.
+  const pendingList = [ccLine({ type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "x" }] }), ccLine({ type: "result", subtype: "success" })].join("\n");
+  assert.equal(finalEvent("claude-code", pendingList), null);
+  const pendingStart = [ccLine({ type: "system", subtype: "task_started", task_id: "b" }), ccLine({ type: "result", subtype: "success" })].join("\n");
+  assert.equal(finalEvent("claude-code", pendingStart), null);
+  // Brak wyniku (prawdziwe zawieszenie) i log ucięty w trakcie zapisu.
+  assert.equal(finalEvent("claude-code", ccLine({ type: "assistant", message: { content: [] } })), null);
+  assert.equal(finalEvent("claude-code", ""), null);
+  // Codex: turn.completed / turn.failed; Antigravity: event result; OpenCode: bez strumienia.
+  assert.deepEqual(finalEvent("codex", ccLine({ type: "item.completed" }) + "\n" + ccLine({ type: "turn.completed", usage: {} })), { harness: "codex", subtype: "turn.completed", is_error: false, duration_s: null });
+  assert.equal(finalEvent("codex", ccLine({ type: "turn.failed" })).is_error, true);
+  assert.equal(finalEvent("codex", ccLine({ type: "turn.completed" }) + "\n" + ccLine({ type: "item.started" })), null);
+  assert.equal(finalEvent("antigravity", ccLine({ event: "result", result: { status: "SUCCESS" } })).is_error, false);
+  assert.equal(finalEvent("antigravity", ccLine({ event: "result", result: { status: "ERROR" } })).is_error, true);
+  assert.equal(finalEvent("opencode", "Done.\n"), null);
+});
+
+test("session-end: strażnik po ciszy zapisuje znacznik i wysyła SIGINT do agenta", async () => {
+  const { spawn } = await import("node:child_process");
+  const dir = tempDir("bench-session-end-");
+  const log = join(dir, "agent.log");
+  const marker = join(dir, "session-end.json");
+  const pidFile = join(dir, "agent.pid");
+  writeFileSync(log, ccFinished());
+  // "Agent", który nie schodzi sam — kończy się dopiero na SIGINT.
+  const agent = spawn(process.execPath, ["-e", "process.on('SIGINT', () => process.exit(130)); setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  const exited = new Promise((done) => agent.on("exit", (code, signal) => done({ code, signal })));
+  writeFileSync(pidFile, String(agent.pid));
+  const watcher = spawn(process.execPath, [join(ROOT, ".bench-kit", "docker", "session-end.mjs"), "claude-code", log, "1", marker, pidFile], { stdio: "ignore" });
+  const watcherExit = new Promise((done) => watcher.on("exit", done));
+  const killer = setTimeout(() => { agent.kill("SIGKILL"); watcher.kill("SIGKILL"); }, 20_000);
+  try {
+    assert.deepEqual(await exited, { code: 130, signal: null }, "agent zatrzymany SIGINT-em przez strażnika");
+    await watcherExit;
+    const note = JSON.parse(readFileSync(marker, "utf8"));
+    assert.equal(note.grace_s, 1);
+    assert.equal(note.result_error, false);
+    assert.equal(note.subtype, "success");
+    assert.ok(Math.abs(note.result_epoch_s - Math.floor(Date.now() / 1000)) < 30);
+  } finally {
+    clearTimeout(killer);
+  }
+});
+
+test("session-end: strażnik nie rusza sesji bez zdarzenia końcowego", async () => {
+  const { spawn } = await import("node:child_process");
+  const dir = tempDir("bench-session-hang-");
+  const log = join(dir, "agent.log");
+  writeFileSync(log, ccLine({ type: "assistant", message: { content: [{ type: "tool_use", name: "Bash", input: {} }] } }) + "\n");
+  const agent = spawn(process.execPath, ["-e", "process.on('SIGINT', () => process.exit(130)); setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  writeFileSync(join(dir, "agent.pid"), String(agent.pid));
+  const watcher = spawn(process.execPath, [join(ROOT, ".bench-kit", "docker", "session-end.mjs"), "claude-code", log, "0", join(dir, "m.json"), join(dir, "agent.pid")], { stdio: "ignore" });
+  await new Promise((done) => setTimeout(done, 5000));
+  try {
+    assert.equal(agent.exitCode, null, "prawdziwe zawieszenie zostaje watchdogowi runnera");
+    assert.equal(existsSync(join(dir, "m.json")), false);
+  } finally {
+    agent.kill("SIGKILL");
+    watcher.kill("SIGKILL");
+  }
+});
+
+test("attempt: zatrzymanie po wyniku klasyfikuje zdarzenie końcowe, nie kod sygnału", async () => {
+  const { classifiedExecution, detectHarnessFailure } = await command("attempt.ts");
+  const { signalFromExit } = await lib("containers.ts");
+  const { parseModelId } = await lib("harness.ts");
+  const after = (agent_exit, result_error = false) => ({
+    agent_exit, timed_out: false, wall_duration_s: 400,
+    stopped_after_result: { result_at: "2026-12-14T10:37:00.000Z", grace_s: 45, result_error, process_wall_s: 447 },
+  });
+  // 130 po SIGINT strażnika nie jest killem sygnałowym (retry / infra_failure).
+  assert.ok(signalFromExit(130));
+  assert.equal(classifiedExecution(after(130)).agent_exit, 0);
+  assert.equal(signalFromExit(classifiedExecution(after(137)).agent_exit), null);
+  assert.equal(classifiedExecution(after(0, true)).agent_exit, 1, "wynik z błędem idzie zwykłą ścieżką awarii providera/harnessu");
+  // Bez stopped_after_result — bez zmian.
+  const plain = { agent_exit: 130, timed_out: false, wall_duration_s: 1 };
+  assert.equal(classifiedExecution(plain), plain);
+  assert.equal(classifiedExecution(null), null);
+  const dir = tempDir("bench-after-result-");
+  writeFileSync(join(dir, "agent.log"), ccFinished());
+  writeFileSync(join(dir, "metrics.json"), JSON.stringify({ tokens: { input: 10, output: 5 } }));
+  assert.equal(detectHarnessFailure(dir, classifiedExecution(after(130)), parseModelId("claude-code:claude-opus-5-5")), null);
+});
+
+test("reclassify: zachowane zawieszenie po wyniku → zakończona, ze śladem; odmowy", async () => {
+  const { reclassifyStalledAttempt, loadFinalEvent } = await lib("reclassify.ts");
+  const { AttemptSchema } = await import(join(ROOT, ".bench-kit", "runner", "src", "schemas", "attempt.ts"));
+  const finalEvent = await loadFinalEvent(ROOT);
+  const stalled = {
+    format: 1, task: "t", model: "opus-cc-sub", harness: { name: "claude-code", version: "2.1.302", route: "native" },
+    trial: 1, image: "bench-task-t:latest", start_sha: "a".repeat(40), pinned_commit: "b".repeat(40), task_hash: "c".repeat(64),
+    idle_s: 900, failure_kind: "harness", kit_version: "0.46.0", started_at: "2026-12-14T09:09:47.056Z", finished_at: "2026-12-14T09:52:59.532Z",
+    timeout_s: 2400, memory_limit_mb: null, infra_failure: true, provider_error: false, resource_kill: false, stopped: null, attempts: 2,
+    execution: { agent_exit: 0, timed_out: false, wall_duration_s: 1335 }, workspace_preserved: true,
+  };
+  const stallLog = "awaria harnessu (claude-code): zawieszenie — brak aktywności harnessu (log, zdarzenia, tokeny) przez 15 min\n";
+  const metrics = { cost_usd: 6.65, cost_source: "harness", tokens: { input: 324, output: 77402 }, duration_s: 157.7, result_subtype: "success" };
+  const trial = ({ attempt = stalled, log = ccFinished(), container = stallLog, metricsJson = metrics } = {}) => {
+    const dir = tempDir("bench-reclassify-");
+    writeFileSync(join(dir, "attempt.json"), JSON.stringify(attempt));
+    writeFileSync(join(dir, "agent.log"), log);
+    writeFileSync(join(dir, "container.log"), container);
+    writeFileSync(join(dir, "metrics.json"), JSON.stringify(metricsJson));
+    writeFileSync(join(dir, "patch.diff"), "diff --git a/r.md b/r.md\n");
+    return dir;
+  };
+
+  const dir = trial();
+  const now = new Date("2026-12-14T12:00:00Z");
+  const next = reclassifyStalledAttempt(dir, "0.46.1", finalEvent, now);
+  const saved = JSON.parse(readFileSync(join(dir, "attempt.json"), "utf8"));
+  assert.deepEqual(saved, next);
+  assert.ok(AttemptSchema.safeParse(saved).success);
+  assert.equal(saved.infra_failure, false);
+  assert.equal("failure_kind" in saved, false);
+  assert.deepEqual(saved.execution, {
+    agent_exit: 0, timed_out: false, wall_duration_s: 157.7,
+    stopped_after_result: { result_at: null, grace_s: null, result_error: false, subtype: "success", process_wall_s: 1335, source: "reclassify" },
+  });
+  assert.deepEqual(saved.reclassified.from, { infra_failure: true, failure_kind: "harness", idle_s: 900, execution: stalled.execution });
+  assert.equal(saved.reclassified.kit_version, "0.46.1");
+  assert.equal(saved.reclassified.at, now.toISOString());
+  assert.match(saved.reclassified.reason, /zdarzeniu końcowym/);
+  // patch.diff, metrics.json i container.log nietknięte.
+  assert.equal(readFileSync(join(dir, "patch.diff"), "utf8"), "diff --git a/r.md b/r.md\n");
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, "metrics.json"), "utf8")), metrics);
+  assert.equal(readFileSync(join(dir, "container.log"), "utf8"), stallLog);
+
+  const refuse = (opts, pattern) => {
+    const d = trial(opts);
+    const before = readFileSync(join(d, "attempt.json"), "utf8");
+    assert.throws(() => reclassifyStalledAttempt(d, "0.46.1", finalEvent), pattern);
+    assert.equal(readFileSync(join(d, "attempt.json"), "utf8"), before, "odmowa niczego nie zapisuje");
+  };
+  assert.throws(() => reclassifyStalledAttempt(dir, "0.46.1", finalEvent), /już przeklasyfikowana/);
+  refuse({ log: ccLine({ type: "assistant", message: { content: [] } }) + "\n" }, /prawdziwe zawieszenie/);
+  refuse({ log: ccFinished({ type: "result", subtype: "error_during_execution", is_error: true }) }, /zgłasza błąd/);
+  refuse({ container: "awaria harnessu (claude-code): agent zakończył się kodem 1 bez żadnego tokenu\n" }, /nie jest zawieszenie/);
+  refuse({ attempt: { ...stalled, failure_kind: "timeout", infra_failure: false } }, /nie jest zawieszenie/);
+  refuse({ metricsJson: { tokens: { input: 1, output: 1 }, incomplete: true } }, /niekompletny/);
+  refuse({ metricsJson: { cost_usd: null, tokens: { input: 1, output: 1 } } }, /result_subtype/);
+});

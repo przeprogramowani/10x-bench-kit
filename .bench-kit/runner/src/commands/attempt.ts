@@ -101,6 +101,7 @@ import {
   type ResolvedPrice,
 } from "../lib/pricing.ts";
 import { ATTEMPT_FORMAT_VERSION } from "../schemas/attempt.ts";
+import { loadFinalEvent, reclassifyStalledAttempt } from "../lib/reclassify.ts";
 import type { Task } from "../schemas/task.ts";
 
 /** Docker may own the adapter file. Replace it in the runner-owned directory. */
@@ -124,6 +125,8 @@ interface Options {
   out: string | null;
   prepared: boolean;
   engine: string | null;
+  /** `--reclassify <katalog próby>` — re-klasyfikacja zachowanej próby (lib/reclassify.ts). */
+  reclassify: string | null;
 }
 
 function parseArgs(args: string[]): Options | null {
@@ -140,6 +143,7 @@ function parseArgs(args: string[]): Options | null {
     out: null,
     prepared: false,
     engine: null,
+    reclassify: null,
   };
   const positional: string[] = [];
   for (let i = 0; i < args.length; i++) {
@@ -158,6 +162,11 @@ function parseArgs(args: string[]): Options | null {
     else if (arg === "--prepared") opts.prepared = true;
     else if (arg === "--engine") opts.engine = value() ?? null;
     else if (arg === "--root") opts.root = resolve(value() ?? "");
+    else if (arg === "--reclassify") {
+      const dir = value();
+      if (!dir) return null;
+      opts.reclassify = resolve(dir);
+    }
     else if (arg.startsWith("--")) return null;
     else positional.push(arg);
   }
@@ -173,6 +182,9 @@ function parseArgs(args: string[]): Options | null {
   if (opts.maxCost !== null && (!Number.isFinite(opts.maxCost) || opts.maxCost <= 0)) return null;
   if (opts.trialIndex !== null && (opts.trials !== null || opts.smoke)) return null;
   if (opts.smoke && opts.trials !== null && opts.trials !== 1) return null;
+  // --reclassify niczego nie uruchamia — nie łączy się z opcjami biegu.
+  if (opts.reclassify && (positional.length || opts.tasks || opts.models || opts.trials !== null || opts.trialIndex !== null ||
+    opts.force || opts.parallel !== null || opts.smoke || opts.maxCost !== null || opts.out || opts.prepared || opts.engine)) return null;
   return opts;
 }
 
@@ -330,6 +342,26 @@ export function detectHarnessFailure(
 }
 
 
+type Execution = {
+  agent_exit: number;
+  timed_out: boolean;
+  wall_duration_s: number;
+  stopped_after_result?: { result_error: boolean; grace_s: number | null; process_wall_s: number } | null;
+};
+
+/**
+ * Wykonanie widziane przez klasyfikację. Harness zatrzymany po zdarzeniu
+ * końcowym (docker/session-end.mjs) kończy się kodem sygnału (130 / 137)
+ * albo dowolnym kodem po SIGINT — ten kod nie mówi nic o sesji. Wynik
+ * pochodzi wtedy ze zdarzenia: 0, gdy sesja zakończyła się sukcesem, 1, gdy
+ * zdarzenie zgłosiło błąd (wtedy działa zwykłe wykrywanie awarii providera
+ * i harnessu). execution.json zachowuje prawdziwy kod wyjścia.
+ */
+export function classifiedExecution<T extends Execution | null>(execution: T): T {
+  if (!execution?.stopped_after_result) return execution;
+  return { ...execution, agent_exit: execution.stopped_after_result.result_error ? 1 : 0, timed_out: false };
+}
+
 /** ENOSPC albo EDQUOT (limit tmpfs per użytkownik; Node zgłasza go jako "Unknown system error -122"). */
 export function isDiskFull(err: unknown): boolean {
   const e = err as NodeJS.ErrnoException | null;
@@ -411,6 +443,7 @@ export async function attemptCommand(args: string[]): Promise<number> {
         "                     [--trials n | --trial-index n] [--force] [--parallel n]",
         "                     [--smoke] [--max-cost <usd>] [--out <dir>] [--prepared]",
         "                     [--engine docker|podman] [--root <dir>]",
+        "       bench attempt --reclassify <katalog próby> [--root <dir>]",
       ].join("\n"),
     );
     return 2;
@@ -420,6 +453,27 @@ export async function attemptCommand(args: string[]): Promise<number> {
   if (!root) {
     console.error(`error: nie znaleziono bench.config.yaml od ${opts.root} w górę — to nie jest instancja benchmarku`);
     return 1;
+  }
+
+  if (opts.reclassify) {
+    // Zachowana próba "zawieszona" po zdarzeniu końcowym → zwykłe zakończenie,
+    // z pierwotną klasyfikacją w attempt.json → reclassified (lib/reclassify.ts).
+    const kitVersion = readFileSync(join(root, ".bench-kit", "VERSION"), "utf8").trim();
+    try {
+      const next = reclassifyStalledAttempt(opts.reclassify, kitVersion, await loadFinalEvent(root));
+      const execution = next.execution as { wall_duration_s: number; stopped_after_result: { process_wall_s: number } };
+      const rel = relative(root, opts.reclassify) || opts.reclassify;
+      console.log(
+        `reclassify: ${rel} — awaria harnessu (zawieszenie) → zakończona; wynik ze zdarzenia końcowego, ` +
+          `czas sesji ${execution.wall_duration_s}s (proces ${execution.stopped_after_result.process_wall_s}s); ` +
+          "pierwotna klasyfikacja w attempt.json → reclassified",
+      );
+      console.log(`następny krok (ocena tej próby → results/):\n  bench evaluate --attempt ${rel}`);
+      return 0;
+    } catch (err) {
+      console.error(`reclassify: odmowa — ${(err as Error).message}`);
+      return 1;
+    }
   }
 
   try {
@@ -677,7 +731,7 @@ export async function attemptCommand(args: string[]): Promise<number> {
       // z HTTP 500 wliczona do median to pomiar pogody, nie modelu.
       // Ta sama mechanika dla kodów sygnałowych 128+N: SIGKILL bez
       // timeoutu to prawie zawsze wyczerpanie zasobów.
-      let execution: { agent_exit: number; timed_out: boolean; wall_duration_s: number } | null = null;
+      let execution: Execution | null = null;
       let infraFailure = false;
       let providerError = false;
       let harnessFailure: string | null = null;
@@ -753,21 +807,26 @@ export async function attemptCommand(args: string[]): Promise<number> {
         stopped = readStopRequest(trialDir);
 
         const executionPath = join(trialDir, "execution.json");
-        execution = readTrialJson(executionPath, label);
+        execution = readTrialJson<Execution>(executionPath, label);
+        // Po zatrzymaniu po wyniku klasyfikuje zdarzenie końcowe, nie kod sygnału.
+        const outcome = classifiedExecution(execution);
         infraFailure = !stopped && (result.status !== 0 || !execution);
-        providerError = !infraFailure && !stopped && detectProviderError(trialDir, execution, harness);
+        providerError = !infraFailure && !stopped && detectProviderError(trialDir, outcome, harness);
         // Awaria harnessu (lub kod ≠ 0 bez tokenów — także po awarii providera):
         // to nie jest wynik modelu, więc nie może trafić do oceny.
-        harnessFailure = !infraFailure && !stopped ? detectHarnessFailure(trialDir, execution, harness) : null;
+        harnessFailure = !infraFailure && !stopped ? detectHarnessFailure(trialDir, outcome, harness) : null;
         // Zawieszenie wykryte przez watchdog: awaria harnessu (retry 1×, potem
         // infra_failure) — nie timeout modelu i nie kill zasobowy.
+        // Strażnik w kontenerze zatrzymał agenta po zdarzeniu końcowym — sesja
+        // skończona, nawet jeśli watchdog zdążył też zgłosić ciszę.
+        if (execution?.stopped_after_result) stalledFor = null;
         if (!stopped && stalledFor !== null) {
           infraFailure = false;
           providerError = false;
           harnessFailure = `zawieszenie — brak aktywności harnessu (log, zdarzenia, tokeny) przez ${Math.round(stalledFor / 60)} min`;
         }
         // Zatrzymana próba kończy się SIGINT-em (exit 130) — to nie kill zasobowy.
-        const signal = !infraFailure && !providerError && !stopped && stalledFor === null && execution && !execution.timed_out ? signalFromExit(execution.agent_exit) : null;
+        const signal = !infraFailure && !providerError && !stopped && stalledFor === null && outcome && !outcome.timed_out ? signalFromExit(outcome.agent_exit) : null;
         if (stopped) {
           stoppedCount++;
           console.error(
@@ -854,6 +913,12 @@ export async function attemptCommand(args: string[]): Promise<number> {
           );
         } else if (execution && execution.timed_out) {
           console.log(`trial:  ${label} — TIMEOUT po ${task.timeout_s}s (artefakty częściowe zapisane)`);
+        } else if (execution?.stopped_after_result) {
+          const after = execution.stopped_after_result;
+          console.log(
+            `trial:  ${label} — zakończona (wynik sesji ${after.result_error ? "z błędem" : "OK"}, ${execution.wall_duration_s}s); ` +
+              `harness nie zszedł po zdarzeniu końcowym — zatrzymany po ${after.grace_s ?? "?"}s ciszy (exit ${execution.agent_exit}, proces ${after.process_wall_s}s)`,
+          );
         } else if (execution) {
           console.log(`trial:  ${label} — zakończona (agent exit ${execution.agent_exit}, ${execution.wall_duration_s}s)`);
         }

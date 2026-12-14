@@ -43,7 +43,8 @@ attempts/<zadanie>/<model-sanitized>/trial-<n>/
 ├── agent.stderr.log    # stderr harnessu JSONL (Claude Code, Codex; poza gitem)
 ├── metrics.json        # koszt/tokeny/czas ze stanu harnessu tej próby
 │                       #   (+ wycena runnera ze źródłem — metrics-adapter/README.md)
-├── execution.json      # surowy status wykonania (agent_exit, timed_out, wall)
+├── execution.json      # surowy status wykonania (agent_exit, timed_out, wall,
+│                       #   stopped_after_result — patrz „Harness, który nie schodzi")
 ├── workspace/          # stan /workspace po pracy agenta — POZA gitem (GB)
 ├── signal.json         # tylko przy killu sygnałowym po retry (diagnostyka)
 ├── container.log       # tylko przy awarii infrastruktury — także awarii
@@ -196,6 +197,46 @@ i nie jest częścią kontraktu próby.
   `{reason, requested_at, by}` albo `null` / brak) = próba zatrzymana na
   żądanie (patrz „Puls, zatrzymanie…"); zawsze idzie w parze
   z `infra_failure: true`. Pole jest addytywne — `format` pozostaje `1`.
+- **Harness, który nie schodzi po wyniku**: CLI potrafi wypisać
+  zdarzenie końcowe sesji i nie zakończyć procesu (Claude Code 2.1.302
+  z subagentami w tle: kilka `{"type":"result"}` z rzędu, potem cisza).
+  `trial.sh` uruchamia obok agenta strażnika `docker/session-end.mjs`:
+  gdy OSTATNIM zdarzeniem `agent.log` jest zdarzenie końcowe (Claude
+  Code `result`, Codex `turn.completed` / `turn.failed`, Antigravity
+  `result`; OpenCode — brak strumienia, nie dotyczy), nie ma zadań w tle
+  w toku, a log stoi `RESULT_GRACE_S` = 45 s, strażnik wysyła SIGINT do
+  `timeout` agenta (jak zatrzymanie z runnera; SIGKILL po 30 s). Próba
+  kończy się normalnie: `patch.diff`, metryki i `workspace/` jak zawsze,
+  a `execution.json` (i `attempt.json.execution`) dostaje
+  `stopped_after_result` = `{result_at, grace_s, result_error, subtype,
+  process_wall_s}`. `wall_duration_s` liczy się wtedy do zdarzenia
+  końcowego, `process_wall_s` to pełny czas procesu z czekaniem.
+  `agent_exit` zostaje prawdziwym kodem po sygnale (zwykle 130), ale
+  klasyfikację robi zdarzenie końcowe: bez błędu = zwykłe zakończenie
+  (bez retry, bez `infra_failure`), z błędem = zwykłe wykrywanie awarii
+  providera / harnessu. Prawdziwe zawieszenie (brak zdarzenia końcowego)
+  zostaje po staremu: watchdog runnera po 15 min ciszy, awaria harnessu.
+  Pole jest addytywne — `format` pozostaje `1`; `null` / brak = agent
+  zszedł sam.
+- **Re-klasyfikacja** (`bench attempt --reclassify <katalog próby>`):
+  próba zachowana przed 0.46.1 jako zawieszenie harnessu
+  (`failure_kind: "harness"`, `infra_failure: true`, `container.log`
+  zaczyna się od `awaria harnessu (…): zawieszenie`), choć `agent.log`
+  kończy się zdarzeniem końcowym bez błędu. Runner sprawdza strumień tą
+  samą funkcją co strażnik (`finalEvent`) i zmienia WYŁĄCZNIE
+  `attempt.json`: `infra_failure: false`, bez `failure_kind`,
+  `execution.wall_duration_s` z czasu zdarzenia końcowego (Claude Code:
+  `duration_ms`), `execution.stopped_after_result` z `source:
+  "reclassify"` (`result_at` / `grace_s` nieznane = `null`,
+  `process_wall_s` = pierwotny czas), a pierwotna klasyfikacja trafia do
+  `reclassified` = `{from: {infra_failure, failure_kind, idle_s,
+  execution}, reason, kit_version, at}`. `patch.diff`, `agent.log`,
+  `metrics.json` (koszt i tokeny już pochodzą ze zdarzenia końcowego),
+  `execution.json` i `container.log` zostają nietknięte. Odmowa (kod 1,
+  bez zapisu), gdy brak zdarzenia końcowego bez błędu, awaria jest inna
+  niż zawieszenie, `metrics.json` nie pochodzi ze zdarzenia końcowego,
+  próba jest w toku albo już przeklasyfikowana. Potem:
+  `bench evaluate --attempt <katalog>`.
 - **Świadomość dryfu**: `task_hash` w `attempt.json` to hash katalogu
   zadania W CHWILI WYKONANIA; `bench evaluate` porównuje go z bieżącym
   i głośno ostrzega przy rozjeździe (wynik dostaje stempel bieżącej

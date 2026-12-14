@@ -6,6 +6,37 @@ porównywalności wyników — dashboard nie miesza wyników sprzed i po takim
 release. Zmiany łamiące schemat `task.yaml` lub `bench.config.yaml` zawsze
 są `[scoring-breaking]` i wymagają noty migracyjnej.
 
+## 0.46.1 — 2026-12-14
+
+**Harness, który nie schodzi po wyniku sesji, to zwykłe zakończenie.**
+Neutralny — bramka zaliczenia, wersja scoringu i stemple ery bez zmian;
+zachowane próby i wyniki pozostają świeże.
+
+- **Strażnik końca sesji.** Claude Code 2.1.302 w sesji z subagentami
+  w tle potrafi wypisać końcowe zdarzenie `result` i nie zakończyć
+  procesu. Dotąd próbę zatrzymywał dopiero watchdog runnera po 15 min
+  ciszy i zapisywał ją jako awarię harnessu (`infra_failure`), retry
+  wisiał tak samo, a bezpiecznik wstrzymywał cały bieg — mimo skończonej
+  pracy. Teraz `trial.sh` uruchamia obok agenta `docker/session-end.mjs`:
+  gdy ostatnim zdarzeniem strumienia jest zdarzenie końcowe (Claude Code
+  `result`, Codex `turn.completed`/`turn.failed`, Antigravity `result`),
+  bez zadań w tle w toku, a log stoi 45 s (`RESULT_GRACE_S`), agent
+  dostaje SIGINT. Próba kończy się normalnie z wynikiem ze zdarzenia:
+  `execution.stopped_after_result` (`result_at`, `grace_s`,
+  `result_error`, `subtype`, `process_wall_s`), `wall_duration_s` do
+  zdarzenia końcowego. Prawdziwe zawieszenie (bez zdarzenia końcowego)
+  działa jak dotąd. Obraz bazowy przebudowuje się raz (nowy plik w
+  `docker/`).
+- **`bench attempt --reclassify <katalog próby>`** — próba zachowana
+  wcześniej jako takie zawieszenie przechodzi na zwykłe zakończenie tą
+  samą logiką co strażnik, z pierwotną klasyfikacją w
+  `attempt.json.reclassified` (`from`, `reason`, `kit_version`, `at`).
+  Zmienia tylko `attempt.json`; `patch.diff` i metryki zostają. Odmawia,
+  gdy strumień nie kończy się zdarzeniem końcowym bez błędu. Potem
+  `bench evaluate --attempt <katalog>` (ATTEMPT_FORMAT.md).
+- Schemat `attempt.json` przyjmuje `failure_kind: null` i luźny obiekt
+  `reclassified` (także ślad ręcznej re-klasyfikacji).
+
 ## 0.46.0 — 2026-12-13
 
 **Subskrypcje CLI (eksperymentalnie), punkt kontrolny startu i osobne

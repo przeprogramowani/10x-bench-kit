@@ -66,6 +66,20 @@ HEARTBEAT_S=20
   done
 ) &
 heartbeat_pid=$!
+# Strażnik końca sesji (session-end.mjs): gdy CLI wypisało zdarzenie
+# końcowe (Claude Code `result`, Codex `turn.completed`/`turn.failed`,
+# Antigravity `result`), nie ma zadań w tle, a log stoi RESULT_GRACE_S
+# sekund, proces i tak nie zszedł — strażnik zapisuje znacznik i wysyła
+# SIGINT do `timeout` agenta (jak zatrzymanie z runnera). Próba kończy się
+# wtedy normalnie z wynikiem ze zdarzenia (execution.json →
+# stopped_after_result), zamiast czekać 15 min na watchdog runnera
+# i zostać awarią harnessu. Prawdziwe zawieszenie (brak zdarzenia
+# końcowego) zostaje watchdogowi. BENCH_RESULT_GRACE_S — tylko dla testów.
+RESULT_GRACE_S="${BENCH_RESULT_GRACE_S:-45}"
+session_end=/bench/session-end.json
+rm -f "$session_end"
+node /bench/session-end.mjs "$harness" "$out/agent.log" "$RESULT_GRACE_S" "$session_end" /bench/agent.pid >/dev/null 2>&1 &
+session_end_pid=$!
 run_agent() { sh -c 'echo $$ >/bench/agent.pid; exec "$@"' run_agent "$@"; }
 case "$harness" in
   opencode)
@@ -152,10 +166,29 @@ EOF
     agent_exit=2
     ;;
 esac
-kill "$heartbeat_pid" 2>/dev/null
-wait "$heartbeat_pid" 2>/dev/null
+kill "$heartbeat_pid" "$session_end_pid" 2>/dev/null
+wait "$heartbeat_pid" "$session_end_pid" 2>/dev/null
 end_epoch=$(date +%s)
 wall_s=$((end_epoch - start_epoch))
+
+# Agent zatrzymany przez strażnika po zdarzeniu końcowym: czas sesji to
+# czas do tego zdarzenia (mtime logu w chwili wykrycia), nie do wyjścia
+# procesu; pełny czas procesu zostaje w process_wall_s.
+stopped_after_result=null
+if [ -s "$session_end" ]; then
+  process_wall_s=$wall_s
+  result_epoch=$(node -p 'require(process.argv[1]).result_epoch_s' "$session_end" 2>/dev/null || echo "$end_epoch")
+  wall_s=$((result_epoch - start_epoch))
+  [ "$wall_s" -lt 0 ] && wall_s=0
+  [ "$wall_s" -gt "$process_wall_s" ] && wall_s=$process_wall_s
+  stopped_after_result=$(node -e '
+    const n = require(process.argv[1]);
+    process.stdout.write(JSON.stringify({
+      result_at: new Date(n.result_epoch_s * 1000).toISOString(),
+      grace_s: n.grace_s, result_error: n.result_error, subtype: n.subtype ?? null,
+      process_wall_s: Number(process.argv[2]),
+    }));' "$session_end" "$process_wall_s" 2>/dev/null || echo null)
+fi
 
 # patch.diff: workspace vs punkt startowy. `git add -A` łapie pliki
 # nieśledzone; diff --cached vs commit startowy łapie też zmiany, które
@@ -190,11 +223,14 @@ esac
 timed_out=false
 [ "$agent_exit" -eq 124 ] && timed_out=true
 [ "$agent_exit" -eq 137 ] && [ "$wall_s" -ge "$timeout_s" ] && timed_out=true
+# Zatrzymanie po zdarzeniu końcowym to koniec sesji, nie timeout.
+[ "$stopped_after_result" != null ] && timed_out=false
 cat >"$out/execution.json" <<EOF
 {
   "agent_exit": $agent_exit,
   "timed_out": $timed_out,
-  "wall_duration_s": $wall_s
+  "wall_duration_s": $wall_s,
+  "stopped_after_result": $stopped_after_result
 }
 EOF
 

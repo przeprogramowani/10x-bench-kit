@@ -20,10 +20,33 @@ import { z } from "zod";
 
 export const ATTEMPT_FORMAT_VERSION = 1;
 
+/**
+ * Harness zatrzymany po zdarzeniu końcowym (docker/session-end.mjs): CLI
+ * wypisało wynik sesji, ale proces nie zszedł. Wynik próby pochodzi ze
+ * zdarzenia (`result_error`), nie z kodu wyjścia po sygnale.
+ * `source: "reclassify"` = próba zachowana przed poprawką, przeklasyfikowana
+ * przez `bench attempt --reclassify` (result_at / grace_s nieznane).
+ */
+export const StoppedAfterResultSchema = z.object({
+  /** Chwila zdarzenia końcowego (mtime agent.log w chwili wykrycia); null = nieznana. */
+  result_at: z.string().nullable(),
+  /** Ile sekund ciszy po zdarzeniu strażnik odczekał przed SIGINT; null = nieznane. */
+  grace_s: z.number().nonnegative().nullable(),
+  /** Zdarzenie końcowe zgłosiło błąd (is_error / turn.failed / status ≠ SUCCESS). */
+  result_error: z.boolean(),
+  subtype: z.string().nullable().optional(),
+  /** Pełny czas życia procesu agenta (z czekaniem po wyniku), s. */
+  process_wall_s: z.number().nonnegative(),
+  source: z.enum(["watcher", "reclassify"]).optional(),
+});
+
 export const ExecutionSchema = z.object({
   agent_exit: z.number().int(),
   timed_out: z.boolean(),
+  /** Czas sesji agenta; przy stopped_after_result — do zdarzenia końcowego. */
   wall_duration_s: z.number().min(0),
+  /** null / brak = agent zszedł sam (albo timeout / zatrzymanie). */
+  stopped_after_result: StoppedAfterResultSchema.nullable().optional(),
 });
 
 export const AttemptSchema = z.object({
@@ -63,7 +86,8 @@ export const AttemptSchema = z.object({
   trial: z.number().int().positive(),
   /** Obraz zadania użyty w próbie (odtwarzalny z task.yaml). */
   image: z.string().min(1),
-  failure_kind: z.enum(["stopped", "signal", "provider", "harness", "container", "timeout"]).optional(),
+  /** null / brak = bez awarii (null zapisuje m.in. ręczna re-klasyfikacja). */
+  failure_kind: z.enum(["stopped", "signal", "provider", "harness", "container", "timeout"]).nullable().optional(),
   idle_s: z.number().nonnegative().nullable().optional(),
   environment_id: z.string().min(1).optional(),
   /** Commit startowy workspace'u (punkt odniesienia patch.diff). */
@@ -102,6 +126,21 @@ export const AttemptSchema = z.object({
    * Brak pola = starsze próby (zachowany).
    */
   workspace_preserved: z.boolean().optional(),
+  /**
+   * Ślad re-klasyfikacji (`bench attempt --reclassify`): pierwotna
+   * klasyfikacja (`from`: infra_failure, failure_kind, idle_s, execution),
+   * powód, wersja kitu i chwila. Obiekt luźny — przyjmuje też ślad
+   * ręcznej re-klasyfikacji operatora (np. pole `by`). Brak pola =
+   * klasyfikacja z chwili wykonania.
+   */
+  reclassified: z
+    .looseObject({
+      from: z.record(z.string(), z.unknown()),
+      reason: z.string().min(1),
+      kit_version: z.string().min(1).optional(),
+      at: z.string().min(1),
+    })
+    .optional(),
 });
 
 export type Attempt = z.infer<typeof AttemptSchema>;

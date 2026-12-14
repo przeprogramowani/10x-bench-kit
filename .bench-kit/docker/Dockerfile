@@ -32,7 +32,7 @@ RUN mkdir -p /bench/xdg-data /bench/claude-home /bench/codex-home /bench/out /wo
 
 # Cykl próby + adaptery metryk (szew harness ↔ kit) + ocena nie-LLM.
 COPY trial.sh subscription.sh judge.sh /bench/
-COPY heartbeat.mjs /bench/heartbeat.mjs
+COPY heartbeat.mjs session-end.mjs /bench/
 COPY metrics-adapter/ /bench/metrics-adapter/
 COPY evaluate.mjs /bench/evaluate.mjs
 RUN chmod +x /bench/trial.sh
