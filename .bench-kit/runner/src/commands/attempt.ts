@@ -70,7 +70,7 @@ import { hostname } from "node:os";
 import { randomUUID } from "node:crypto";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { findInstanceRoot, loadConfig, loadTask } from "../lib/instance.ts";
-import { attemptImageTag, baseImageTag, cliImageTag, detectEngine, engineMemoryBytes, ensureAttemptImage, ensureBaseImage, ensureCliImage, imageId, resourceLimitArgs, sh, shAsync, signalFromExit } from "../lib/containers.ts";
+import { attemptImageTag, baseImageTag, cliImageTag, detectEngine, engineMemoryBytes, ensureAttemptImage, ensureBaseImage, ensureCliImage, containerOomKilled, imageId, killDiagnosis, resourceLimitArgs, sh, shAsync, signalFromExit, type KillDiagnosis } from "../lib/containers.ts";
 import { hashTaskDir } from "../lib/era.ts";
 import { toolchainFingerprint } from "../lib/environment.ts";
 import { writeRunMarker } from "../lib/matrix.ts";
@@ -104,7 +104,7 @@ import {
   type Catalog,
   type ResolvedPrice,
 } from "../lib/pricing.ts";
-import { ATTEMPT_FORMAT_VERSION } from "../schemas/attempt.ts";
+import { ATTEMPT_FORMAT_VERSION, type SignalKill } from "../schemas/attempt.ts";
 import { antigravityQuota } from "../lib/antigravity-quota.ts";
 import { archiveInterruption, type Interruption } from "../lib/quota.ts";
 import { loadFinalEvent, reclassifyStalledAttempt } from "../lib/reclassify.ts";
@@ -769,6 +769,10 @@ export async function attemptCommand(args: string[]): Promise<number> {
       let stopped: StopRequest | null = null;
       let quota: Interruption | null = null;
       let attempts = 0;
+      // Every SIGKILL of the agent, retried ones included — the retry is
+      // silent otherwise and `bench run status` under-reports kills.
+      const kills: SignalKill[] = [];
+      let lastKill: KillDiagnosis | null = null;
       const runningPath = join(trialDir, "running.json");
       for (;;) {
         attempts++;
@@ -780,7 +784,11 @@ export async function attemptCommand(args: string[]): Promise<number> {
         }
         const container = containerName(name, model, trial, attempts);
         const marker = readJsonFile<Record<string, unknown>>(runningPath);
-        if (marker) writeJsonAtomic(runningPath, { ...marker, container, attempt: attempts });
+        if (marker) writeJsonAtomic(runningPath, { ...marker, container, attempt: attempts, kills: kills.length });
+        // No --rm: the container's OOM flag is read after it exits (see below).
+        // A leftover from a dead process with the same name would block --name;
+        // `rm` without -f removes only a stopped container.
+        sh(engine, ["rm", container], { timeout: 30_000 });
         console.log(`trial:  ${label} …`);
         // Puls próby (heartbeat.json z kontenera) → progress.json z kosztem;
         // stop.json → SIGINT do agenta, po STOP_GRACE_S kill kontenera.
@@ -815,7 +823,6 @@ export async function attemptCommand(args: string[]): Promise<number> {
           engine,
           [
             "run",
-            "--rm",
             "--name",
             container,
             "-v",
@@ -834,6 +841,9 @@ export async function attemptCommand(args: string[]): Promise<number> {
           { timeout: (task.timeout_s + 300) * 1000, ...(trialEnv ? { env: trialEnv } : {}) },
         );
         clearInterval(watch);
+        // State.OOMKilled tells a container memory limit kill from any other SIGKILL.
+        const oomKilled = containerOomKilled(engine, container);
+        sh(engine, ["rm", "-f", container], { timeout: 60_000 });
         stopped = readStopRequest(trialDir);
 
         const executionPath = join(trialDir, "execution.json");
@@ -857,6 +867,10 @@ export async function attemptCommand(args: string[]): Promise<number> {
         }
         // Zatrzymana próba kończy się SIGINT-em (exit 130) — to nie kill zasobowy.
         const signal = !infraFailure && !providerError && !stopped && stalledFor === null && outcome && !outcome.timed_out ? signalFromExit(outcome.agent_exit) : null;
+        if (signal) {
+          lastKill = signal.likely_oom ? killDiagnosis(oomKilled, memoryMb) : null;
+          kills.push({ attempt: attempts, agent_exit: outcome?.agent_exit ?? null, signal_name: signal.name, oom_killed: oomKilled });
+        }
         if (stopped) {
           stoppedCount++;
           console.error(
@@ -903,7 +917,7 @@ export async function attemptCommand(args: string[]): Promise<number> {
             ? "awaria providera (5xx/429 w agent.log)"
             : harnessFailure
             ? `awaria harnessu — ${harnessFailure}`
-            : `agent zabity sygnałem (exit ${execution?.agent_exit} = ${signal?.name}${signal?.likely_oom ? ", prawdopodobnie OOM" : ""})`;
+            : `agent zabity sygnałem (exit ${execution?.agent_exit} = ${signal?.name}${lastKill ? `, ${lastKill.summary}` : ""})`;
           console.error(`trial:  ${label} — ${why}, retry próby; pierwsze podejście: ${archive}`);
           continue;
         }
@@ -923,12 +937,12 @@ export async function attemptCommand(args: string[]): Promise<number> {
                 signal: signal.signal,
                 signal_name: signal.name,
                 likely_oom: signal.likely_oom,
+                oom_killed: kills[kills.length - 1]?.oom_killed ?? null,
+                cause: lastKill?.cause ?? null,
                 memory_limit_mb: memoryMb,
-                hint: signal.likely_oom
-                  ? memoryMb !== null
-                    ? `SIGKILL przy limicie ${memoryMb} MiB — podnieś resources.memory_mb / task.memory_mb albo zapiecz środowisko polem prepare w task.yaml`
-                    : "SIGKILL bez jawnego limitu — najpewniej OOM killer maszyny silnika; ustaw resources.memory_mb (atrybucja) i sprawdź pamięć maszyny (bench doctor)"
-                  : "kod sygnałowy bez timeoutu — sprawdź agent.log i stabilność środowiska",
+                kills,
+                summary: lastKill?.summary ?? null,
+                hint: lastKill?.hint ?? "kod sygnałowy bez timeoutu — sprawdź agent.log i stabilność środowiska",
                 agent_log_tail: logTail,
               },
               null,
@@ -936,8 +950,8 @@ export async function attemptCommand(args: string[]): Promise<number> {
             ) + "\n",
           );
           console.error(
-            `trial:  ${label} — ZABITA sygnałem ${signal.name} także po retry (${signal.likely_oom ? "prawdopodobnie OOM" : "przyczyna nieznana"}); ` +
-              `próba nieinterpretowalna, wyłączona z oceny; diagnostyka: ${trialDir}/signal.json`,
+            `trial:  ${label} — ZABITA sygnałem ${signal.name} także po retry (${lastKill?.summary ?? "przyczyna nieznana"}); ` +
+              `próba nieinterpretowalna, wyłączona z oceny; ${lastKill ? `${lastKill.hint}; ` : ""}diagnostyka: ${trialDir}/signal.json`,
           );
         } else if (infraFailure) {
           failures++;
@@ -1041,6 +1055,7 @@ export async function attemptCommand(args: string[]): Promise<number> {
             resource_kill: resourceKill,
             stopped,
             attempts,
+            signal_kills: kills,
             execution,
             workspace_preserved: workspacePreserved,
           },

@@ -106,7 +106,14 @@ defaults:
 resources:
   # 6144 = mieści instalację + build dużego monorepo JS/TS. Maszyna
   # silnika potrzebuje >= limitu + zapas (podman machine set -m 8192);
-  # `bench doctor` porównuje jedno z drugim.
+  # `bench doctor` porównuje jedno z drugim, także parallel × memory_mb.
+  # Harness OpenCode potrafi sam dojść do ~6 GiB w pierwszej minucie
+  # sesji — przy próbach przez OpenCode na większym repo 6144 bywa za
+  # mało (SIGKILL z OOMKilled w signal.json). Wtedy podnieś limit (np.
+  # 12288) PRZED pierwszymi wynikami i dopasuj parallel do pamięci silnika.
+  # Jeśli OOM wraca także przy wyższym limicie, podejrzewaj harness (CLI
+  # agenta) — np. wyciek pamięci w przypiętej wersji — zamiast dalej
+  # podnosić limit; spróbuj innej wersji harnessu albo profilu CLI.
   memory_mb: 6144
 
 # Workspace każdej próby jest ZAWSZE zachowywany na dysku

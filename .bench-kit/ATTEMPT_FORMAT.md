@@ -69,7 +69,8 @@ attempts/<zadanie>/<model-sanitized>/trial-<n>/
 ├── execution.json      # surowy status wykonania (agent_exit, timed_out, wall,
 │                       #   stopped_after_result — patrz „Harness, który nie schodzi")
 ├── workspace/          # stan /workspace po pracy agenta — POZA gitem (GB)
-├── signal.json         # tylko przy killu sygnałowym po retry (diagnostyka)
+├── signal.json         # tylko przy killu sygnałowym po retry (diagnostyka:
+│                       #   oom_killed = State.OOMKilled silnika, cause, hint)
 ├── container.log       # tylko przy awarii infrastruktury — także awarii
 │                       #   harnessu po retry (pierwsza linia mówi, co zawiodło)
 ├── running.json        # TYLKO w trakcie wykonania — marker próby w toku (poza gitem)
@@ -221,6 +222,16 @@ i nie jest częścią kontraktu próby.
   a różny `id` jako istotną zmianę środowiska. Brak pola = próba sprzed
   0.47.0. Pole jest addytywne — `format` pozostaje `1`; stempla ery nie
   zmienia.
+- **Kille sygnałem** (pole addytywne, `format` pozostaje `1`):
+  `attempt.json.signal_kills` = lista `{attempt, agent_exit, signal_name,
+  oom_killed}` — każdy SIGKILL agenta w tej próbie, także pierwszy,
+  ukryty przez retry (próba zaliczona po retry ma tu jeden wpis).
+  `oom_killed` to `State.OOMKilled` kontenera z silnika: `true` = OOM
+  w cgroupie kontenera (przy jawnym limicie: przekroczone
+  `resources.memory_mb`), `false` = kill spoza limitu kontenera (OOM całej
+  maszyny silnika, kill z zewnątrz), `null` = nieodczytane. Brak pola =
+  próba sprzed tej zmiany. Kontener próby nie startuje z `--rm` — runner
+  czyta flagę i usuwa go sam.
 - **Atrybucja awarii**: `infra_failure`/`resource_kill`/`provider_error`
   w `attempt.json` wyłączają próbę z oceny zamiast wliczać zero do
   median; `bench evaluate` pomija je z warningiem. Awaria harnessu to też
