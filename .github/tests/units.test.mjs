@@ -2386,7 +2386,7 @@ test("kill diagnosis: OOMKilled names the memory_mb limit, a kill without it doe
   assert.match(oom.summary, /przekroczył limit pamięci resources\.memory_mb = 6144 MiB \(OOMKilled\)/);
   assert.match(oom.hint, /podnieś resources\.memory_mb/);
   assert.match(oom.hint, /stemplem ery/);
-  assert.match(oom.hint, /ten sam model ginie od OOM także przy wyższym limicie, podejrzewaj parę harness\/model/);
+  assert.match(oom.hint, /OOM wraca także przy wyższym limicie, podejrzewaj harness \(CLI agenta\) — np\. wyciek pamięci w przypiętej wersji — zamiast dalej podnosić limit; spróbuj innej wersji harnessu/);
   assert.doesNotMatch(oom.summary, /prawdopodobnie/);
 
   const external = killDiagnosis(false, 6144);
@@ -2437,7 +2437,7 @@ test("bench run: kill · retry column counts kills hidden by the retry, in the t
   const health = runHealth(jobs);
   assert.equal(health.status, "review");
   assert.ok(health.warnings.some(w => /1 × kill sygnałem w 1 próbach \(1 × OOM kontenera/.test(w)), health.warnings.join("\n"));
-  assert.ok(health.warnings.some(w => /podejrzewaj parę harness\/model, nie limit/.test(w) && !/za niski/.test(w)), health.warnings.join("\n"));
+  assert.ok(health.warnings.some(w => /podejrzewaj harness \(CLI agenta\) — np\. wyciek pamięci w przypiętej wersji — zamiast dalej podnosić limit/.test(w) && !/za niski/.test(w)), health.warnings.join("\n"));
   const run = { id: "r1", status: "done", host: "h", created_at: new Date().toISOString(), options: { parallel: 1, eval_parallel: 1, budget_usd: null }, jobs, spent_usd: 0.2, live_usd: 0, breaker: null, stop_reason: null };
   const table = renderRun(run, "finished");
   assert.match(table, /kill · retry/);

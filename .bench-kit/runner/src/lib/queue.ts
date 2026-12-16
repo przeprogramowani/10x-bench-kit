@@ -378,7 +378,7 @@ export function runHealth(jobs: Job[]) {
     const kills = killed.reduce((n, j) => n + (j.kills ?? 0), 0);
     const oom = killed.reduce((n, j) => n + (j.oom_kills ?? 0), 0);
     warnings.push(
-      `${kills} × kill sygnałem w ${killed.length} próbach${oom ? ` (${oom} × OOM kontenera — limit resources.memory_mb przekroczony; jeśli ten sam model ginie od OOM także przy wyższym limicie, podejrzewaj parę harness/model, nie limit)` : ""}` +
+      `${kills} × kill sygnałem w ${killed.length} próbach${oom ? ` (${oom} × OOM kontenera — limit resources.memory_mb przekroczony; jeśli OOM wraca także przy wyższym limicie, podejrzewaj harness (CLI agenta) — np. wyciek pamięci w przypiętej wersji — zamiast dalej podnosić limit; spróbuj innej wersji harnessu albo profilu CLI)` : ""}` +
         " — liczone także kille ukryte przez retry; kolumna kill · retry",
     );
   }

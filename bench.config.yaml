@@ -111,9 +111,9 @@ resources:
   # sesji — przy próbach przez OpenCode na większym repo 6144 bywa za
   # mało (SIGKILL z OOMKilled w signal.json). Wtedy podnieś limit (np.
   # 12288) PRZED pierwszymi wynikami i dopasuj parallel do pamięci silnika.
-  # Jeśli ten sam model ginie od OOM także przy wyższym limicie,
-  # podejrzewaj parę harness/model (inny profil CLI albo wersja
-  # harnessu), zamiast dalej podnosić limit.
+  # Jeśli OOM wraca także przy wyższym limicie, podejrzewaj harness (CLI
+  # agenta) — np. wyciek pamięci w przypiętej wersji — zamiast dalej
+  # podnosić limit; spróbuj innej wersji harnessu albo profilu CLI.
   memory_mb: 6144
 
 # Workspace każdej próby jest ZAWSZE zachowywany na dysku

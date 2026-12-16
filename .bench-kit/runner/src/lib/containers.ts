@@ -252,7 +252,7 @@ export function killDiagnosis(oomKilled: boolean | null, memoryMb: number | null
         `podnieś resources.memory_mb (albo memory_mb w task.yaml) powyżej ${memoryMb} MiB — limit nie mieści szczytu harnessu i projektu. ` +
         "memory_mb jest stemplem ery: zmiana przy istniejących wynikach zamyka erę, więc ustaw go przed pierwszymi wynikami. " +
         "Równoległość × memory_mb musi zmieścić się w pamięci maszyny silnika (bench doctor); w razie potrzeby zmniejsz --parallel. " +
-        "Jeśli ten sam model ginie od OOM także przy wyższym limicie, podejrzewaj parę harness/model (inny profil CLI albo wersja harnessu), zamiast dalej podnosić limit",
+        "Jeśli OOM wraca także przy wyższym limicie, podejrzewaj harness (CLI agenta) — np. wyciek pamięci w przypiętej wersji — zamiast dalej podnosić limit; spróbuj innej wersji harnessu albo innego profilu CLI",
     };
   }
   if (oomKilled === false) {
