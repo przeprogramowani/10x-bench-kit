@@ -294,7 +294,6 @@ export function phaseCounts(jobs: Pick<Job, "phase">[]): Record<JobPhase, number
   return counts;
 }
 
-/** Krótka linia stanu biegu (status, `bench status`). */
 /**
  * Kill and retry counts of a trial from attempt.json (finished) or
  * running.json (in progress: `kills` so far, `attempt` = current attempt).
@@ -318,6 +317,7 @@ export function killRetryCell(job: Pick<Job, "kills" | "oom_kills" | "retries">)
   return `${killPart} · ${retries}`;
 }
 
+/** Krótka linia stanu biegu (status, `bench status`). */
 export function runSummaryLine(run: RunState): string {
   const c = phaseCounts(run.jobs);
   const passed = run.jobs.filter((j) => j.result?.passed).length;
@@ -378,7 +378,7 @@ export function runHealth(jobs: Job[]) {
     const kills = killed.reduce((n, j) => n + (j.kills ?? 0), 0);
     const oom = killed.reduce((n, j) => n + (j.oom_kills ?? 0), 0);
     warnings.push(
-      `${kills} × kill sygnałem w ${killed.length} próbach${oom ? ` (${oom} × OOM kontenera — limit resources.memory_mb za niski)` : ""}` +
+      `${kills} × kill sygnałem w ${killed.length} próbach${oom ? ` (${oom} × OOM kontenera — limit resources.memory_mb przekroczony; jeśli ten sam model ginie od OOM także przy wyższym limicie, podejrzewaj parę harness/model, nie limit)` : ""}` +
         " — liczone także kille ukryte przez retry; kolumna kill · retry",
     );
   }
