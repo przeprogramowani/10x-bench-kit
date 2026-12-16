@@ -49,6 +49,19 @@ export const ExecutionSchema = z.object({
   stopped_after_result: StoppedAfterResultSchema.nullable().optional(),
 });
 
+/**
+ * One SIGKILL of the agent within a trial (the first one is retried).
+ * oom_killed = the engine's State.OOMKilled for that container; null =
+ * unreadable (older engine, container already gone).
+ */
+export const SignalKillSchema = z.object({
+  attempt: z.number().int().positive(),
+  agent_exit: z.number().int().nullable(),
+  signal_name: z.string(),
+  oom_killed: z.boolean().nullable(),
+});
+export type SignalKill = z.infer<typeof SignalKillSchema>;
+
 export const AttemptSchema = z.object({
   /** Wersja formatu zachowanej próby (ATTEMPT_FORMAT.md). */
   format: z.number().int().positive(),
@@ -130,6 +143,12 @@ export const AttemptSchema = z.object({
   stopped: z.object({ reason: z.string(), requested_at: z.string(), by: z.string() }).nullable().optional(),
   /** Liczba podejść (retry przy awarii providera / kill'u sygnałem). */
   attempts: z.number().int().positive(),
+  /**
+   * Every SIGKILL of the agent in this trial, retried ones included. A trial
+   * that succeeded on retry still carries its first kill here. Absent =
+   * attempt from before this field.
+   */
+  signal_kills: z.array(SignalKillSchema).optional(),
   execution: ExecutionSchema.nullable(),
   /**
    * false = kopia workspace/ po próbie nie powiodła się (pełny dysk) —

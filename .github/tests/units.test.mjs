@@ -2378,3 +2378,93 @@ test("executive: a single model — measured, nothing to compare; unknown cost i
   assert.match(pl.text, /Zmierzono jeden model/);
   assert.throws(() => execFileSync(process.execPath, [ANALYSIS, "--root", root, "--exec", join(root, "x.html"), "--lang", "de"], { stdio: "pipe" }));
 });
+
+test("kill diagnosis: OOMKilled names the memory_mb limit, a kill without it does not blame the limit", async () => {
+  const { killDiagnosis } = await lib("containers.ts");
+  const oom = killDiagnosis(true, 6144);
+  assert.equal(oom.cause, "container_oom");
+  assert.match(oom.summary, /przekroczył limit pamięci resources\.memory_mb = 6144 MiB \(OOMKilled\)/);
+  assert.match(oom.hint, /podnieś resources\.memory_mb/);
+  assert.match(oom.hint, /stemplem ery/);
+  assert.doesNotMatch(oom.summary, /prawdopodobnie/);
+
+  const external = killDiagnosis(false, 6144);
+  assert.equal(external.cause, "not_container_oom");
+  assert.match(external.summary, /OOMKilled=false.*to nie limit resources\.memory_mb/);
+  assert.match(external.hint, /nie naprawi/);
+
+  const unlimited = killDiagnosis(true, null);
+  assert.equal(unlimited.cause, "container_oom");
+  assert.match(unlimited.hint, /ustaw resources\.memory_mb/);
+
+  const unknown = killDiagnosis(null, 6144);
+  assert.equal(unknown.cause, "unknown");
+  assert.match(unknown.summary, /prawdopodobnie OOM/);
+  assert.match(unknown.hint, /SIGKILL przy limicie 6144 MiB/);
+});
+
+test("containerOomKilled reads State.OOMKilled and degrades to null", async () => {
+  const { containerOomKilled } = await lib("containers.ts");
+  // No such engine binary: unreadable, never a guess.
+  assert.equal(containerOomKilled("bench-no-such-engine", "bench-x"), null);
+  const src = readFileSync(join(ROOT, ".bench-kit", "runner", "src", "commands", "attempt.ts"), "utf8");
+  const run = src.slice(src.indexOf("const result = await shAsync("), src.indexOf("runImage,\n            \"/bench/trial.sh\""));
+  assert.doesNotMatch(run, /"--rm"/, "the trial container must survive its exit so its OOM flag can be read");
+  assert.match(src, /containerOomKilled\(engine, container\);\n\s*sh\(engine, \["rm", "-f", container\]/);
+});
+
+test("bench run: kill · retry column counts kills hidden by the retry, in the table, health and --json", async () => {
+  const { trialKillCounts, killRetryCell, runHealth } = await lib("queue.ts");
+  const { renderRun } = await command("run.ts");
+  // Killed once (OOM), passed on retry: the attempt is not excluded but the kill shows.
+  const retried = trialKillCounts({ attempts: 2, signal_kills: [{ attempt: 1, agent_exit: 137, signal_name: "SIGKILL", oom_killed: true }] });
+  assert.deepEqual(retried, { kills: 1, oom_kills: 1, retries: 1 });
+  assert.equal(killRetryCell(retried), "1 OOM · 1");
+  // Killed twice, once without the OOM flag.
+  const twice = trialKillCounts({ attempts: 2, signal_kills: [{ oom_killed: true }, { oom_killed: false }] });
+  assert.equal(killRetryCell(twice), "2 (1 OOM) · 1");
+  // Provider retry without a kill; clean trial; older attempt without the field.
+  assert.equal(killRetryCell(trialKillCounts({ attempts: 2 })), "0 · 1");
+  assert.equal(killRetryCell(trialKillCounts({ attempts: 1, signal_kills: [] })), "");
+  assert.equal(killRetryCell(trialKillCounts({ attempts: 1 })), "");
+  // In progress: running.json carries kills so far and the current attempt.
+  assert.deepEqual(trialKillCounts({ attempt: 2, kills: 1 }), { kills: 1, oom_kills: 0, retries: 1 });
+
+  const base = { task: "t", model: "m", identity: undefined, phase: "done", reason: null, queued_at: "", started_at: null, finished_at: null, eval_started_at: null,
+    cost_usd: 0.1, live: null, heartbeat_age_s: null, result: { passed: true, total: 80, pass_reason: "ok" }, dir: "attempts/t/m/trial-1", timeout_s: 60, memory_mb: 6144 };
+  const jobs = [{ ...base, id: "a", trial: 1, ...retried }, { ...base, id: "b", trial: 2 }];
+  const health = runHealth(jobs);
+  assert.equal(health.status, "review");
+  assert.ok(health.warnings.some(w => /1 × kill sygnałem w 1 próbach \(1 × OOM kontenera/.test(w)), health.warnings.join("\n"));
+  const run = { id: "r1", status: "done", host: "h", created_at: new Date().toISOString(), options: { parallel: 1, eval_parallel: 1, budget_usd: null }, jobs, spent_usd: 0.2, live_usd: 0, breaker: null, stop_reason: null };
+  const table = renderRun(run, "finished");
+  assert.match(table, /kill · retry/);
+  assert.match(table, /t × m × 1 .*1 OOM · 1/);
+  // --json serializes the job as is.
+  assert.equal(JSON.parse(JSON.stringify(jobs[0])).kills, 1);
+});
+
+test("doctor: parallel × memory_mb above engine memory warns, with the era note", async () => {
+  const { memoryFitCheck, hasResults } = await command("doctor.ts");
+  const GiB = 1024 ** 3;
+  const over = memoryFitCheck({ engineBytes: 15.6 * GiB, parallel: 2, memoryMb: 12288, hasResults: false });
+  assert.equal(over.status, "WARN");
+  assert.match(over.detail, /2 × resources\.memory_mb 12288 MiB = 24576 MiB > pamięć maszyny silnika 15974 MiB/);
+  assert.match(over.fix, /--parallel do 1/);
+  assert.match(over.fix, /zanim powstaną pierwsze wyniki/);
+  const withResults = memoryFitCheck({ engineBytes: 15.6 * GiB, parallel: 2, memoryMb: 12288, hasResults: true });
+  assert.match(withResults.fix, /zamknie erę/);
+  const fits = memoryFitCheck({ engineBytes: 15.6 * GiB, parallel: 2, memoryMb: 6144, hasResults: false });
+  assert.equal(fits.status, "OK");
+  assert.match(fits.detail, /stemplem ery/);
+  assert.doesNotMatch(memoryFitCheck({ engineBytes: 15.6 * GiB, parallel: 1, memoryMb: 6144, hasResults: true }).detail, /ery/);
+  assert.equal(memoryFitCheck({ engineBytes: null, parallel: 2, memoryMb: 6144, hasResults: false }), null);
+  assert.equal(memoryFitCheck({ engineBytes: 16 * GiB, parallel: 2, memoryMb: null, hasResults: false }), null);
+
+  const root = tempDir("bench-doctor-results-");
+  assert.equal(hasResults(root), false);
+  mkdirSync(join(root, "results", "t", "m", "trial-1"), { recursive: true });
+  assert.equal(hasResults(root), false);
+  writeFileSync(join(root, "results", "t", "m", "trial-1", "result.json"), "{}");
+  assert.equal(hasResults(root), true);
+});

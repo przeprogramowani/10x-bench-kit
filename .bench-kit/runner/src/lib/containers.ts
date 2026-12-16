@@ -209,6 +209,71 @@ export function signalFromExit(exitCode: number): { signal: number; name: string
 }
 
 /**
+ * Flaga OOM silnika dla zakończonego kontenera (`State.OOMKilled` —
+ * docker i podman). true = jądro zabiło proces w cgroupie kontenera
+ * OOM killerem; false = silnik nie widział OOM w kontenerze; null = nie
+ * da się odczytać (kontener już usunięty, inny silnik, błąd). Kontener
+ * próby nie startuje z --rm właśnie po to, żeby dało się to odczytać.
+ */
+export function containerOomKilled(engine: string, container: string): boolean | null {
+  const result = sh(engine, ["inspect", "--format", "{{.State.OOMKilled}}", container], { timeout: 30_000 });
+  if (result.status !== 0) return null;
+  const value = (result.stdout ?? "").trim();
+  return value === "true" ? true : value === "false" ? false : null;
+}
+
+export interface KillDiagnosis {
+  /** container_oom = OOMKilled; not_container_oom = SIGKILL bez flagi OOM; unknown = flaga nieznana. */
+  cause: "container_oom" | "not_container_oom" | "unknown";
+  /** Krótko, do linii logu (retry, porażka po retry, powód w bench run status). */
+  summary: string;
+  /** Co zrobić — trafia do signal.json. */
+  hint: string;
+}
+
+/**
+ * Przyczyna SIGKILL-a agenta z flagi OOM kontenera. Zamiast "prawdopodobnie
+ * OOM" mówi wprost: przekroczony limit resources.memory_mb (podnieś go) albo
+ * kill spoza limitu kontenera (podnoszenie memory_mb nie pomoże).
+ */
+export function killDiagnosis(oomKilled: boolean | null, memoryMb: number | null): KillDiagnosis {
+  if (oomKilled === true) {
+    if (memoryMb === null) {
+      return {
+        cause: "container_oom",
+        summary: "OOM w kontenerze bez jawnego limitu (OOMKilled) — skończyła się pamięć maszyny silnika",
+        hint: "ustaw resources.memory_mb (atrybucja OOM, stempel ery — przed pierwszymi wynikami) i sprawdź pamięć maszyny silnika: bench doctor",
+      };
+    }
+    return {
+      cause: "container_oom",
+      summary: `kontener przekroczył limit pamięci resources.memory_mb = ${memoryMb} MiB (OOMKilled)`,
+      hint:
+        `podnieś resources.memory_mb (albo memory_mb w task.yaml) powyżej ${memoryMb} MiB — limit nie mieści szczytu harnessu i projektu. ` +
+        "memory_mb jest stemplem ery: zmiana przy istniejących wynikach zamyka erę, więc ustaw go przed pierwszymi wynikami. " +
+        "Równoległość × memory_mb musi zmieścić się w pamięci maszyny silnika (bench doctor); w razie potrzeby zmniejsz --parallel",
+    };
+  }
+  if (oomKilled === false) {
+    return {
+      cause: "not_container_oom",
+      summary: "SIGKILL bez OOM kontenera (OOMKilled=false) — to nie limit resources.memory_mb",
+      hint:
+        "kill spoza limitu kontenera: OOM killer całej maszyny silnika (za mało pamięci VM na parallel × memory_mb) albo proces zabity z zewnątrz; " +
+        "sprawdź bench doctor i log jądra maszyny silnika — samo podniesienie memory_mb tego nie naprawi",
+    };
+  }
+  return {
+    cause: "unknown",
+    summary: "prawdopodobnie OOM (flaga OOM kontenera nieznana)",
+    hint:
+      memoryMb !== null
+        ? `SIGKILL przy limicie ${memoryMb} MiB — podnieś resources.memory_mb / task.memory_mb albo zapiecz środowisko polem prepare w task.yaml`
+        : "SIGKILL bez jawnego limitu — najpewniej OOM killer maszyny silnika; ustaw resources.memory_mb (atrybucja) i sprawdź pamięć maszyny (bench doctor)",
+  };
+}
+
+/**
  * OOM narzędzia budowania WEWNĄTRZ kontenera guarda: kontener kończy się
  * normalnie (guard zwraca exit 1), ale padł kompilator/linker Go albo
  * instalacja zależności, nie kod próby. Taki "czerwony" guard nie jest

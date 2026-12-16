@@ -91,7 +91,7 @@ import {
   readRun,
   readText,
   runDir,
-  runSummaryLine, calibrationPending, runHealth,
+  runSummaryLine, calibrationPending, runHealth, killRetryCell, trialKillCounts,
   supervisorLiveness,
   takeControl,
   writeControl,
@@ -604,6 +604,7 @@ async function supervise(root: string, id: string): Promise<number> {
     job.paid_usd = paid({ ...metrics, billing: attempt.billing ?? metrics?.billing });
     const execution = attempt.execution as { timed_out?: boolean; wall_duration_s?: number } | null;
     job.failure_kind = typeof attempt.failure_kind === "string" ? attempt.failure_kind : undefined;
+    Object.assign(job, trialKillCounts(attempt));
     job.idle_s = typeof attempt.idle_s === "number" ? attempt.idle_s : null;
     job.timed_out = execution?.timed_out === true;
     job.wall_duration_s = execution?.wall_duration_s;
@@ -616,7 +617,8 @@ async function supervise(root: string, id: string): Promise<number> {
       setPhase(job, "cancelled", `zatrzymana (${stopped.reason ?? "?"}) — artefakty częściowe zachowane, wyłączona z oceny`);
     } else if (finishedAttemptKind(attempt, job) === "excluded") {
       const log = attempt.resource_kill ? "signal.json" : attempt.provider_error ? "agent.log" : "container.log";
-      const why = `${exclusion(attempt)} — ${job.dir}/${log}`;
+      const killSummary = attempt.resource_kill ? readJson(join(abs(job), "signal.json"))?.summary : null;
+      const why = `${exclusion(attempt)}${typeof killSummary === "string" ? ` (${killSummary})` : ""} — ${job.dir}/${log}`;
       setPhase(job, "failed", why);
       tripBreaker(job, "attempt", why);
     } else {
@@ -779,6 +781,7 @@ async function supervise(root: string, id: string): Promise<number> {
       const dir = abs(job);
       const marker = readJson(join(dir, "running.json"));
       if (job.phase === "starting" && marker) setPhase(job, "running");
+      if (marker) Object.assign(job, trialKillCounts(marker));
       job.live = readProgress(dir);
       job.heartbeat_age_s = heartbeatAgeS(dir);
       const own = children.get(job.id);
@@ -964,9 +967,10 @@ export function renderRun(run: RunState, liveness: "alive" | "dead" | "finished"
           ? `~$${job.live.cost_usd.toFixed(2)}`
           : "",
     paid: (job.paid_usd === undefined ? paid(job.live) : job.paid_usd)?.toFixed(2) ?? "—",
+    kills: killRetryCell(job),
     detail: jobDetail(job),
   }));
-  const headers = { job: "zadanie × model × próba", phase: "faza", time: "czas", events: "zdarz.", cost: "koszt", paid: "płatne USD", detail: "czynność / powód" };
+  const headers = { job: "zadanie × model × próba", phase: "faza", time: "czas", events: "zdarz.", cost: "koszt", paid: "płatne USD", kills: "kill · retry", detail: "czynność / powód" };
   const keys = Object.keys(headers) as (keyof typeof headers)[];
   const width = Object.fromEntries(keys.map((k) => [k, Math.max(headers[k].length, ...rows.map((r) => r[k].length))])) as Record<keyof typeof headers, number>;
   const line = (r: Record<keyof typeof headers, string>) => keys.map((k) => (k === "detail" ? r[k] : r[k].padEnd(width[k]))).join("  ").trimEnd();
