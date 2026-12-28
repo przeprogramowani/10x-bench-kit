@@ -355,23 +355,33 @@ export function baseImageTag(root: string): string {
   return `bench-env:${environmentHash(root)}-${kit.slice("bench-base:".length)}`;
 }
 
-/** Builds (or refreshes from cache) the kit base image and returns its tag. */
+const imagePresent = (engine: string, image: string): boolean => sh(engine, ["image", "inspect", image], { timeout: 30_000 }).status === 0;
+
+/**
+ * Builds the kit base image, unless it already exists (the tag is a hash of
+ * its inputs), and returns its tag. Skipping the build is not only faster:
+ * with Docker's containerd image store even a fully cached build gives the
+ * image a new ID, and that ID is part of the proof key (lib/proof.ts) and of
+ * the task image key (lib/prepare.ts), so neither would ever be reused.
+ */
 export function ensureKitImage(engine: string, root: string): string {
   const kit = kitImageTag(root);
+  if (imagePresent(engine, kit)) return kit;
   must(engine, ["build", "-q", "-t", kit, dockerDir(root)], "budowa obrazu bazowego", { timeout: 900_000 });
   return kit;
 }
 
 export function ensureBaseImage(engine: string, root: string): string {
-  const kit = ensureKitImage(engine, root);
   const dockerfile = environmentDockerfile(root);
-  if (!dockerfile) return kit;
+  if (!dockerfile) return ensureKitImage(engine, root);
   if (!/^\s*FROM\s+\$\{?BENCH_BASE\}?(\s|$)/m.test(readFileSync(dockerfile, "utf8"))) {
     throw new Error(
       `${ENVIRONMENT_DIR}/Dockerfile musi startować od obrazu kitu: \`ARG BENCH_BASE\` + \`FROM \${BENCH_BASE}\` — skrypty prób i ocena żyją w tym obrazie`,
     );
   }
   const image = baseImageTag(root);
+  if (imagePresent(engine, image)) return image;
+  const kit = ensureKitImage(engine, root);
   must(
     engine,
     ["build", "-q", "--build-arg", `BENCH_BASE=${kit}`, "-t", image, join(root, ENVIRONMENT_DIR)],
@@ -409,8 +419,6 @@ export function cliImageTag(root: string, harness: HarnessName): string {
     .slice(0, 12);
   return `bench-cli-${harness}:${harnessVersion(root, harness)}-${inputs}`;
 }
-
-const imagePresent = (engine: string, image: string): boolean => sh(engine, ["image", "inspect", image], { timeout: 30_000 }).status === 0;
 
 /**
  * Builds the image of one agent CLI, unless it already exists (the tag

@@ -8,10 +8,11 @@ import { nodeBin } from "./environment.ts";
  * Obraz `bench-task-<nazwa>` = obraz bazowy + repo@pin + overlay
  * + commit startowy (+ opcjonalny etap `prepare` z task.yaml).
  */
-import { cpSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { must, removeTree, sh } from "./containers.ts";
+import { imageId, must, removeTree, sh } from "./containers.ts";
 import { fetchPin, initWorkspace, localPinClone } from "./pin-source.ts";
 import { unifyContextFiles } from "./context-files.ts";
 import { loadConfig } from "./instance.ts";
@@ -26,9 +27,71 @@ export interface PreparedTask {
   startSha: string;
 }
 
-/** Zapieka repo@pin + overlay + commit startowy w obraz `bench-task-<nazwa>`. */
+/** Image label with the hash of everything the task image was built from. */
+const INPUTS_LABEL = "bench.task-inputs";
+
+/** Bump when the build recipe below changes what ends up in the image. */
+const RECIPE = 1;
+
+/** Overlay as it lands in the image: paths, contents, exec bits, symlink targets, empty directories. */
+function overlayEntries(dir: string, prefix = ""): string[][] {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir).sort().flatMap((entry) => {
+    if (entry.endsWith(".gitkeep")) return [];
+    const full = join(dir, entry);
+    const path = prefix + entry;
+    const stat = lstatSync(full);
+    if (stat.isSymbolicLink()) return [["link", path, readlinkSync(full)]];
+    if (stat.isDirectory()) return [["dir", path], ...overlayEntries(full, `${path}/`)];
+    return [["file", path, stat.mode & 0o111 ? "x" : "-", createHash("sha256").update(readFileSync(full)).digest("hex")]];
+  });
+}
+
+/**
+ * Hash of the task image inputs. An existing image is reused only when its
+ * label carries the same hash, so anything that changes the image content
+ * has to be here. The kit version stands for the runner code that builds it.
+ */
+export function taskImageInputs(root: string, baseImageId: string, name: string, task: Pick<Task, "commit" | "prepare">): string {
+  const version = join(root, ".bench-kit", "VERSION");
+  return createHash("sha256")
+    .update(JSON.stringify({
+      recipe: RECIPE,
+      kit: existsSync(version) ? readFileSync(version, "utf8").trim() : null,
+      base: baseImageId,
+      pin: task.commit,
+      prepare: task.prepare ?? null,
+      context: loadConfig(root).defaults.context_files,
+      prompt: createHash("sha256").update(readFileSync(join(root, "tasks", name, "prompt.md"))).digest("hex"),
+      overlay: overlayEntries(join(root, "tasks", name, "overlay")),
+    }))
+    .digest("hex");
+}
+
+/** Start commit baked into a task image; null = image missing or unreadable. */
+export function imageStartSha(engine: string, image: string): string | null {
+  const read = sh(engine, ["run", "--rm", image, "cat", "/bench/start-sha"], { timeout: 120_000 });
+  const startSha = read.stdout?.trim() ?? "";
+  return read.status === 0 && /^[0-9a-f]{40}$/.test(startSha) ? startSha : null;
+}
+
+/**
+ * Zapieka repo@pin + overlay + commit startowy w obraz `bench-task-<nazwa>`.
+ * Obraz zbudowany z tych samych wejść (etykieta `bench.task-inputs`) jest
+ * brany bez budowy; wymuszenie: `docker rmi bench-task-<nazwa>`.
+ */
 export function prepareTaskImage(engine: string, root: string, baseImage: string, name: string, task: Task, repoUrl: string): PreparedTask {
   const image = `bench-task-${sanitize(name)}:latest`;
+  const baseId = imageId(engine, baseImage);
+  const inputs = baseId ? taskImageInputs(root, baseId, name, task) : null;
+  if (inputs) {
+    const label = sh(engine, ["image", "inspect", "--format", `{{index .Config.Labels "${INPUTS_LABEL}"}}`, image], { timeout: 30_000 });
+    const startSha = label.status === 0 && label.stdout.trim() === inputs ? imageStartSha(engine, image) : null;
+    if (startSha) {
+      console.log(`prepare: ${name} → ${image} (bez zmian od ostatniej budowy, używam istniejącego)`);
+      return { name, task, image, startSha };
+    }
+  }
   const context = mkdtempSync(join(tmpdir(), `bench-prepare-${sanitize(name)}-`));
   try {
     const workspace = join(context, "workspace");
@@ -75,7 +138,7 @@ export function prepareTaskImage(engine: string, root: string, baseImage: string
       : [];
     writeFileSync(
       join(context, "Dockerfile"),
-      [`FROM ${baseImage}`, ...(bin ? [`ENV PATH="${bin}:\${PATH}"`] : []), "COPY workspace/ /workspace/", "COPY prompt.md start-sha /bench/", ...prepareLines, ""].join("\n"),
+      [`FROM ${baseImage}`, ...(bin ? [`ENV PATH="${bin}:\${PATH}"`] : []), "COPY workspace/ /workspace/", "COPY prompt.md start-sha /bench/", ...prepareLines, ...(inputs ? [`LABEL ${INPUTS_LABEL}=${inputs}`] : []), ""].join("\n"),
     );
 
     console.log(

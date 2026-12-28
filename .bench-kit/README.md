@@ -34,6 +34,12 @@ Zawartość:
   jeden `COPY --from` katalogu CLI. Budowane są tylko CLI potrzebne
   w danym biegu, więc bump pinu jednego CLI przebudowuje tylko jego
   obraz i obrazy prób, a wyniki guardów zostają świeże.
+  Obrazy są budowane raz: bazowy i `environment/` rozpoznaje tag (hash
+  wejść), a obraz zadania etykieta `bench.task-inputs` (pin, overlay,
+  prompt, `prepare`, polityka plików instrukcji, obraz bazowy, wersja
+  kitu), więc kolejny `bench run` bez zmian w zadaniu bierze istniejący.
+  Wymuszenie ponownego `prepare` (np. zależności bez lockfile'a):
+  `docker rmi bench-task-<zadanie>`.
 - `workflows/` — workflows GitHub Actions instancji (GHA = zwykłe CI/CD,
   NIE wykonanie prób): `readiness` (spójność instancji on push),
   `leaderboard` (statyczny build dashboardu z `results/` po commicie

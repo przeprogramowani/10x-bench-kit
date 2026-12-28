@@ -75,7 +75,7 @@ import { hashTaskDir } from "../lib/era.ts";
 import { toolchainFingerprint } from "../lib/environment.ts";
 import { writeRunMarker } from "../lib/matrix.ts";
 import { planMatrix, readRunningMarker } from "../lib/plan.ts";
-import { imageExists, prepareTaskImage, sanitize, type PreparedTask } from "../lib/prepare.ts";
+import { imageExists, imageStartSha, prepareTaskImage, sanitize, type PreparedTask } from "../lib/prepare.ts";
 import {
   PROGRESS_INTERVAL_MS,
   STOP_GRACE_S,
@@ -433,9 +433,8 @@ export function nextStepLine(root: string, produced: string[], smoke: boolean, j
 function existingTaskImage(engine: string, name: string, task: Task): PreparedTask | null {
   const image = `bench-task-${sanitize(name)}:latest`;
   if (!imageExists(engine, image)) return null;
-  const read = sh(engine, ["run", "--rm", image, "cat", "/bench/start-sha"], { timeout: 120_000 });
-  const startSha = read.stdout?.trim() ?? "";
-  if (read.status !== 0 || !/^[0-9a-f]{40}$/.test(startSha)) return null;
+  const startSha = imageStartSha(engine, image);
+  if (!startSha) return null;
   console.log(`prepare: ${name} → ${image} (przygotowany przez supervisora)`);
   return { name, task, image, startSha };
 }
