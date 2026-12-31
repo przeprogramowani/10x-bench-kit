@@ -39,6 +39,9 @@ ones, and a tie says nothing about which model to use. The limits are
 limits. Always tell the user this number: in a repo with large PRs it
 can be most of their work.
 
+The JSON field `eligible` counts all changes that passed the scanner's
+filters before `--limit`. It excludes rejected changes even with `--all`.
+
 ## 1. The user named a change
 
 Resolve it to one merged commit on `origin/HEAD`'s first-parent line:
@@ -56,9 +59,9 @@ searched and offer §2. A change without tests can't become a task.
 
 ## 2. The user named nothing
 
-Propose the harder changes when the repo has them. Don't ask the user to
-choose a level; small changes only fill the list when there aren't
-enough harder ones, and then say so.
+Prefer harder changes within each kind of work. Don't ask the user to
+choose a level. Say when a smaller change is needed to cover a kind of
+work or to reach three usable candidates.
 
 One subagent on a cheap model (`model: sonnet` in Claude Code, a mini
 or Flash model elsewhere) runs `mine-prs.mjs --repo .repos/<name>
@@ -94,7 +97,15 @@ mechanical rename is `low`. It goes up when the change
 It goes down with every name the prompt must give away (coupling). This
 is a guess before the first run; the pass rates are the measurement.
 
-Fewer than three usable candidates: widen to `--since 180` and say so.
+Check coverage after skipping existing tasks and unsuitable changes.
+If a bugfix, feature, refactor or requested class is missing, or fewer
+than three usable candidates remain, check the latest raw JSON response.
+While `candidates.length < eligible` and the gap remains, double
+`--limit` up to `eligible` and rerun with the same `--since`. Review
+only the new rows. Use the last scan's `excluded_by_size` for the table.
+
+If fewer than three usable candidates remain after checking the whole
+quarter, widen to `--since 180` and say so. Apply the same coverage check.
 Show the table, and under it how many changes were left out for size
 only. Ask: all, a subset, or something else?
 

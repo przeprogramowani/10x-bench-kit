@@ -80,6 +80,8 @@ for:
      ask "is this the one?".
    - **The user named nothing:** one cheap subagent proposes 3–5
      candidates from the last quarter, harder ones first (MINING.md §2).
+     If a class is missing or fewer than three candidates are usable,
+     increase `--limit` within the quarter before looking further back.
      Show one table with size and expected difficulty, say how many
      changes were left out for size only, and ask: all, a subset, or
      something else?

@@ -895,11 +895,12 @@ if (mode === "scan") {
       }
     }
   }
-  for (const c of all) if (!c.excluded.length && cache[c.sha]) Object.assign(c, cache[c.sha]);
-  const todo = all.filter((c) => !c.excluded.length && c.coupled === null);
+  const eligible = all.filter((c) => c.excluded.length === 0);
+  for (const c of eligible) if (cache[c.sha]) Object.assign(c, cache[c.sha]);
+  const todo = eligible.filter((c) => c.coupled === null);
   const jobs = Math.max(1, Math.min(Number(flag("--jobs", String(availableParallelism()))) || 1, Math.ceil(todo.length / 4)));
   if (todo.length > 0) {
-    const cached = all.filter((c) => !c.excluded.length).length - todo.length;
+    const cached = eligible.length - todo.length;
     console.error(
       `mine-prs: sprzężenie dla ${todo.length} kandydatów (${jobs} wątk${jobs === 1 ? "" : "i"}` +
         `${cached ? `, ${cached} z cache'u` : ""}) — pierwszy skan roku w średnim monorepo to ~1–2 min, kolejne biorą wynik z cache'u`,
@@ -949,8 +950,7 @@ if (mode === "scan") {
   const BROAD_FILES = 3;
   const small = (c) => c.size === "S";
   const narrow = (c) => small(c) || c.src_files.length < BROAD_FILES;
-  const ranked = all
-    .filter((c) => has("--all") || c.excluded.length === 0)
+  const ranked = (has("--all") ? all : eligible)
     .sort(
       (a, b) =>
         (a.excluded.length > 0) - (b.excluded.length > 0) ||
@@ -963,7 +963,15 @@ if (mode === "scan") {
     .slice(0, limit);
   if (has("--json")) {
     const limits = { max_files: maxFiles, max_lines: maxLines };
-    console.log(JSON.stringify({ repo: resolve(repo), limits, scanned: all.length, excluded_by_size: excludedBySize, candidates: ranked }, null, 2));
+    const result = {
+      repo: resolve(repo),
+      limits,
+      scanned: all.length,
+      eligible: eligible.length,
+      excluded_by_size: excludedBySize,
+      candidates: ranked,
+    };
+    console.log(JSON.stringify(result, null, 2));
   } else {
     console.log(`mine-prs: ${all.length} zmian w historii (${since} dni), kandydatów: ${ranked.length}${has("--all") ? " (z wykluczonymi)" : ""}`);
     if (excludedBySize) {
