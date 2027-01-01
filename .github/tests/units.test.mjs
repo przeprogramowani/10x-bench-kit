@@ -4,7 +4,7 @@
 // (wymaga `npm ci --prefix .bench-kit/runner` — zod/yaml).
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
@@ -2377,4 +2377,106 @@ test("executive: a single model — measured, nothing to compare; unknown cost i
   assert.match(pl.text, /Koszt zaakceptowanego wyniku nieznany/);
   assert.match(pl.text, /Zmierzono jeden model/);
   assert.throws(() => execFileSync(process.execPath, [ANALYSIS, "--root", root, "--exec", join(root, "x.html"), "--lang", "de"], { stdio: "pipe" }));
+});
+
+test("task image key: every input that changes the image changes the key", async () => {
+  const { taskImageInputs } = await lib("prepare.ts");
+  const root = tempDir("bench-task-inputs-");
+  const dir = join(root, "tasks", "t");
+  const overlay = join(dir, "overlay");
+  mkdirSync(overlay, { recursive: true });
+  mkdirSync(join(root, ".bench-kit"));
+  const config = readFileSync(join(ROOT, "bench.config.yaml"), "utf8");
+  writeFileSync(join(root, "bench.config.yaml"), config);
+  writeFileSync(join(root, ".bench-kit", "VERSION"), "1.0.0\n");
+  writeFileSync(join(dir, "prompt.md"), "do it");
+  writeFileSync(join(overlay, "run.sh"), "echo a", { mode: 0o644 });
+  const task = { commit: "a".repeat(40), prepare: "npm ci" };
+  const seen = new Set();
+  const key = (t = task, base = "sha256:base") => taskImageInputs(root, base, "t", t);
+  const changed = (what, value) => {
+    assert.ok(!seen.has(value), `${what} must change the key`);
+    seen.add(value);
+  };
+  changed("start", key());
+  assert.ok(seen.has(key()), "same inputs, same key");
+  writeFileSync(join(overlay, ".gitkeep"), "");
+  assert.ok(seen.has(key()), ".gitkeep never reaches the image");
+
+  changed("base image", key(task, "sha256:other"));
+  changed("pin", key({ ...task, commit: "b".repeat(40) }));
+  changed("prepare", key({ ...task, prepare: "npm ci --ignore-scripts" }));
+  changed("no prepare", key({ commit: task.commit }));
+  writeFileSync(join(dir, "prompt.md"), "do it well");
+  changed("prompt", key());
+  writeFileSync(join(overlay, "run.sh"), "echo b");
+  changed("overlay content", key());
+  renameSync(join(overlay, "run.sh"), join(overlay, "start.sh"));
+  changed("overlay path", key());
+  mkdirSync(join(overlay, "empty"));
+  changed("overlay directory", key());
+  if (process.platform !== "win32") {
+    chmodSync(join(overlay, "start.sh"), 0o755);
+    changed("exec bit", key());
+    symlinkSync("missing", join(overlay, "link"));
+    changed("dangling symlink", key());
+  }
+  writeFileSync(join(root, ".bench-kit", "VERSION"), "1.0.1\n");
+  changed("kit version", key());
+  const policy = config.replace(/^(\s*)context_files:.*$/m, "$1context_files: native");
+  writeFileSync(join(root, "bench.config.yaml"), policy === config ? config.replace(/^defaults:\s*$/m, "defaults:\n  context_files: native") : policy);
+  changed("context files policy", key());
+});
+
+test("base image: an existing tag is not rebuilt, so its ID stays the same between starts", { skip: process.platform === "win32" }, async () => {
+  const { ensureBaseImage, baseImageTag } = await lib("containers.ts");
+  const root = tempDir("bench-base-reuse-");
+  mkdirSync(join(root, ".bench-kit", "docker"), { recursive: true });
+  writeFileSync(join(root, ".bench-kit", "docker", "Dockerfile"), "FROM scratch\n");
+  // Fake engine: images are files, every call is logged.
+  const images = join(root, "images");
+  const log = join(root, "log");
+  mkdirSync(images);
+  writeFileSync(log, "");
+  const engine = join(root, "engine");
+  writeFileSync(engine, `#!/bin/bash
+echo "$1" >> "${log}"
+if [ "$1" = image ]; then [ -e "${images}/$3" ]; exit; fi
+while [ $# -gt 0 ]; do [ "$1" = -t ] && touch "${images}/$2"; shift; done
+`, { mode: 0o755 });
+  const builds = () => readFileSync(log, "utf8").split("\n").filter((l) => l === "build").length;
+  assert.equal(ensureBaseImage(engine, root), baseImageTag(root));
+  assert.equal(builds(), 1);
+  ensureBaseImage(engine, root);
+  assert.equal(builds(), 1, "second start reuses the image");
+  mkdirSync(join(root, "environment"));
+  writeFileSync(join(root, "environment", "Dockerfile"), "ARG BENCH_BASE\nFROM ${BENCH_BASE}\n");
+  const derived = ensureBaseImage(engine, root);
+  assert.match(derived, /^bench-env:/);
+  assert.equal(builds(), 2, "only the derived image is built");
+  ensureBaseImage(engine, root);
+  assert.equal(builds(), 2);
+  writeFileSync(join(root, "environment", "Dockerfile"), "ARG BENCH_BASE\nFROM ${BENCH_BASE}\nRUN true\n");
+  assert.notEqual(ensureBaseImage(engine, root), derived);
+  assert.equal(builds(), 3, "changed environment/ is rebuilt");
+  const tool = join(root, "environment/tool");
+  writeFileSync(tool, "echo hello", { mode: 0o644 });
+  const before = ensureBaseImage(engine, root);
+  chmodSync(tool, 0o755);
+  const executable = ensureBaseImage(engine, root);
+  assert.equal(builds(), 5, "changing only file permissions rebuilds the environment");
+  assert.notEqual(executable, before);
+  const { toolchainFingerprint } = await lib("environment.ts");
+  assert.deepEqual(toolchainFingerprint([], executable), toolchainFingerprint([], before));
+  ensureBaseImage(engine, root);
+  assert.equal(builds(), 5, "unchanged permissions still reuse the image");
+  mkdirSync(join(root, "environment/empty"));
+  assert.notEqual(ensureBaseImage(engine, root), executable);
+  writeFileSync(join(root, "environment/other"), "echo hello", { mode: 0o755 });
+  const link = join(root, "environment/active");
+  symlinkSync("tool", link);
+  const linked = ensureBaseImage(engine, root);
+  rmSync(link);
+  symlinkSync("other", link);
+  assert.notEqual(ensureBaseImage(engine, root), linked, "same bytes, different link target");
 });

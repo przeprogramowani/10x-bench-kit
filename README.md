@@ -208,11 +208,14 @@ that a test ran, but only reviewing it against the prompt can establish
 that it asks for the right thing. Static validation flags some literal
 comparisons for that review.
 
-`bench run` and direct `bench attempt` reuse local evidence in
-`.bench-tmp/proofs/` while task, guards, commits, environment image,
-context policy and resource settings match. Explicit validation refreshes
-it. A missing SHA blocks PR tasks. Tasks without a PR reference retain
-the pin-only workflow.
+`bench run` reuses PR evidence in `.bench-tmp/proofs/` at both the
+readiness check and confirmation. Direct `bench attempt` uses the same
+cache. The task, guards, commits, environment image, context policy and
+resource settings must still match, including file permissions and symlink
+targets in the task and guards. Run `bench validate --assert` to refresh
+the evidence, or add `--reuse-proofs` for the same checks as `bench run`.
+A missing SHA blocks PR tasks. For tasks without a PR reference, each
+validation still checks the pin.
 
 For Node projects, verification checks numeric Node majors and exact
 npm, pnpm or Yarn versions declared in `packageManager`. The project

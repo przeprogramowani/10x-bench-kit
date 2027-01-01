@@ -362,7 +362,7 @@ async function checkpointAndStart(root: string, opts: StartOptions, result: Chec
   }
   if (engine) {
     // Dowody zadań są cache'owane, więc drugie przejście z --confirm jest tanie.
-    const validation = spawnSync(process.execPath, selfArgs(["validate", "--root", root, "--assert",
+    const validation = spawnSync(process.execPath, selfArgs(["validate", "--root", root, "--assert", "--reuse-proofs",
       "--tasks", tasks.join(","), "--engine", engine]), { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
     const output = (validation.stdout ?? "") + (validation.stderr ?? "");
     if (validation.status !== 0) {

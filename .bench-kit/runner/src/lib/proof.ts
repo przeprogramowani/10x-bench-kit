@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { parseBacklog } from "../commands/backlog.ts";
 import type { BenchConfig } from "../schemas/config.ts";
 import type { Task } from "../schemas/task.ts";
-import { must, removeTree } from "./containers.ts";
+import { must, removeTree, treeMetadataHash } from "./containers.ts";
 import { hashTaskDir } from "./era.ts";
 import { sha256 } from "./guard-stamp.ts";
 import { localPinClone } from "./pin-source.ts";
@@ -37,18 +37,23 @@ export function evidence(ref: string, outcome: AssertionOutcome | undefined, exp
   return { expected, checks: outcome.checks.map(c => ({ name: c.name, exit: c.exit, log_sha256: sha256(c.log_tail) })) };
 }
 
-export function proveTask(engine: string, root: string, image: string, config: BenchConfig, name: string, task: Task, url: string, refresh = false) {
+// A local proof also depends on permissions, directories and symlink targets.
+// Keep the scoring hash unchanged.
+const proofTreeHash = (dir: string) => sha256(hashTaskDir(dir) + treeMetadataHash(dir));
+
+export function proveTask(engine: string, root: string, image: string, config: BenchConfig, name: string, task: Task, url: string,
+  mode: "pr-only" | "checkpoint" | "refresh" = "pr-only") {
   const merged = mergedCommit(root, name, task);
-  if (!merged && !refresh) return;
+  if (!merged && mode === "pr-only") return;
   const refs = (merged ? task.evaluation : Object.keys(task.reference ?? {})).filter(r => !r.startsWith("judge/"));
   const opts = { depsCache: config.evaluation.deps_cache, memoryMb: task.memory_mb ?? config.resources.memory_mb ?? null, pidsLimit: config.resources.pids_limit ?? null };
   const imageId = must(engine, ["image", "inspect", "--format", "{{.Id}}", image], "odczyt obrazu").trim();
   if (!imageId) throw new Error("brak identyfikatora obrazu");
-  const inputs = { version: 1, imageId, pin: task.commit, merged, task: hashTaskDir(join(root, "tasks", name)),
-    guards: refs.map(ref => [ref, hashTaskDir(join(root, "evaluation-pool", ref))]), opts, context: config.defaults.context_files };
+  const inputs = { version: 2, imageId, pin: task.commit, merged, task: proofTreeHash(join(root, "tasks", name)),
+    guards: refs.map(ref => [ref, proofTreeHash(join(root, "evaluation-pool", ref))]), opts, context: config.defaults.context_files };
   const key = sha256(JSON.stringify(inputs));
   const path = join(root, ".bench-tmp", "proofs", name + ".json");
-  if (!refresh && existsSync(path)) {
+  if (merged && mode !== "refresh" && existsSync(path)) {
     try {
       const prior = JSON.parse(readFileSync(path, "utf8"));
       if (prior.key === key && prior.reference && prior.pin) return;

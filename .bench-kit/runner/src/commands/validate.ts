@@ -57,17 +57,19 @@ interface Options {
   root: string;
   offline: boolean;
   assert: boolean;
+  reuseProofs: boolean;
   engine: string | null;
   /** --tasks: zawęża --assert do zadań partii (schemat i sieć sprawdzane dla całej instancji). */
   tasks: string[] | null;
 }
 
 function parseArgs(args: string[]): Options | null {
-  const opts: Options = { root: process.cwd(), offline: false, assert: false, engine: null, tasks: null };
+  const opts: Options = { root: process.cwd(), offline: false, assert: false, reuseProofs: false, engine: null, tasks: null };
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === "--offline") opts.offline = true;
     else if (arg === "--assert") opts.assert = true;
+    else if (arg === "--reuse-proofs") opts.reuseProofs = true;
     else if (arg === "--tasks") {
       const value = args[++i];
       if (!value) return null;
@@ -84,7 +86,7 @@ function parseArgs(args: string[]): Options | null {
     } else return null;
   }
   if (opts.assert && opts.offline) return null;
-  if (opts.tasks && !opts.assert) return null;
+  if ((opts.tasks || opts.reuseProofs) && !opts.assert) return null;
   return opts;
 }
 
@@ -191,7 +193,7 @@ function openRouterIdsIn(config: Pick<BenchConfig, "defaults" | "judge" | "model
 export async function validateCommand(args: string[]): Promise<number> {
   const opts = parseArgs(args);
   if (!opts) {
-    console.error("usage: bench validate [--offline] [--assert [--tasks a,b]] [--engine docker|podman] [--root <dir>]  (--assert nie łączy się z --offline; --tasks zawęża --assert do zadań partii)");
+    console.error("usage: bench validate [--offline] [--assert [--reuse-proofs] [--tasks a,b]] [--engine docker|podman] [--root <dir>]  (--assert nie łączy się z --offline; --tasks zawęża --assert do zadań partii)");
     return 2;
   }
 
@@ -562,7 +564,7 @@ export async function validateCommand(args: string[]): Promise<number> {
           if (!url || task.commit === PLACEHOLDER_COMMIT) continue; // zaraportowane wyżej
           try {
             console.log(`info:  [${assertDone}/${declared.length}] tasks/${name}`);
-            proveTask(engine, root, image, config, name, task, url, true);
+            proveTask(engine, root, image, config, name, task, url, opts.reuseProofs ? "checkpoint" : "refresh");
           } catch (err) {
             report({ level: "error", where: "tasks/" + name, message: String(err) });
           }
