@@ -34,8 +34,11 @@ Zawartość:
   jeden `COPY --from` katalogu CLI. Budowane są tylko CLI potrzebne
   w danym biegu, więc bump pinu jednego CLI przebudowuje tylko jego
   obraz i obrazy prób, a wyniki guardów zostają świeże.
-  Obrazy są budowane raz: bazowy i `environment/` rozpoznaje tag (hash
-  wejść), a obraz zadania etykieta `bench.task-inputs` (pin, overlay,
+  Obrazy bazowy i `environment/` są rozpoznawane po tagu. W `environment/`
+  zmiana uprawnień, celu dowiązania lub pustego katalogu też wymusza
+  nową budowę. Pierwsza część tagu zachowuje dotychczasowy identyfikator
+  środowiska dla analizy wyników.
+  Obraz zadania rozpoznaje etykieta `bench.task-inputs` (pin, overlay,
   prompt, `prepare`, polityka plików instrukcji, obraz bazowy, wersja
   kitu), więc kolejny `bench run` bez zmian w zadaniu bierze istniejący.
   Wymuszenie ponownego `prepare` (np. zależności bez lockfile'a):

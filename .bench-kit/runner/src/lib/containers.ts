@@ -3,7 +3,7 @@
  * Używane przez run / evaluate / assert / validate --assert.
  */
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { basename, dirname, join, resolve } from "node:path";
@@ -343,6 +343,22 @@ function environmentHash(root: string): string {
   return hash.digest("hex").slice(0, 12);
 }
 
+/** Filesystem inputs missing from the historical path + content hashes. */
+export function treeMetadataHash(dir: string): string {
+  const hash = createHash("sha256");
+  function walk(current: string) {
+    for (const name of readdirSync(current).sort()) {
+      const path = join(current, name);
+      const stat = lstatSync(path);
+      // mode includes both the entry type and its permission bits.
+      hash.update(JSON.stringify([path.slice(dir.length + 1), stat.mode, stat.isSymbolicLink() ? readlinkSync(path) : null]));
+      if (stat.isDirectory()) walk(path);
+    }
+  }
+  walk(dir);
+  return hash.digest("hex");
+}
+
 /**
  * Tag of the image that tasks and guards build on. Without
  * `environment/` it is the kit base image. With it: a derived image whose
@@ -352,7 +368,10 @@ function environmentHash(root: string): string {
 export function baseImageTag(root: string): string {
   const kit = kitImageTag(root);
   if (!environmentDockerfile(root)) return kit;
-  return `bench-env:${environmentHash(root)}-${kit.slice("bench-base:".length)}`;
+  // The first component is part of the toolchain fingerprint in attempt.json.
+  // Only the build cache needs the extra metadata.
+  const build = createHash("sha256").update(kit).update(treeMetadataHash(join(root, ENVIRONMENT_DIR))).digest("hex").slice(0, 12);
+  return `bench-env:${environmentHash(root)}-${build}`;
 }
 
 const imagePresent = (engine: string, image: string): boolean => sh(engine, ["image", "inspect", image], { timeout: 30_000 }).status === 0;
