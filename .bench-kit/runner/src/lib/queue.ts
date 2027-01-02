@@ -47,7 +47,7 @@ export interface JobResult {
 
 export interface Job {
   failure_kind?: string;
-  /** SIGKILLs of the agent in this trial, retried ones included (attempt.json signal_kills / running.json). */
+  /** Agent and container SIGKILLs, including retries. */
   kills?: number;
   /** Of those, kills the engine flagged as container OOM (State.OOMKilled). */
   oom_kills?: number;
@@ -295,14 +295,15 @@ export function phaseCounts(jobs: Pick<Job, "phase">[]): Record<JobPhase, number
 }
 
 /**
- * Kill and retry counts of a trial from attempt.json (finished) or
- * running.json (in progress: `kills` so far, `attempt` = current attempt).
+ * Both attempt.json and running.json carry the same events. Older markers
+ * only had a kill count and the current attempt number.
  */
 export function trialKillCounts(record: Record<string, unknown> | null): Pick<Job, "kills" | "oom_kills" | "retries"> {
   if (!record) return {};
-  const list = Array.isArray(record.signal_kills) ? (record.signal_kills as Array<{ oom_killed?: unknown }>) : null;
+  const list = Array.isArray(record.signal_kills)
+    ? record.signal_kills.filter(k => k?.signal_name === "SIGKILL") : null;
   const kills = list ? list.length : typeof record.kills === "number" ? record.kills : 0;
-  const oom_kills = list ? list.filter(k => k?.oom_killed === true).length : 0;
+  const oom_kills = list ? list.filter(k => k.oom_killed === true).length : 0;
   const attempts = typeof record.attempts === "number" ? record.attempts : typeof record.attempt === "number" ? record.attempt : 1;
   return { kills, oom_kills, retries: Math.max(0, attempts - 1) };
 }
@@ -377,10 +378,8 @@ export function runHealth(jobs: Job[]) {
   if (killed.length) {
     const kills = killed.reduce((n, j) => n + (j.kills ?? 0), 0);
     const oom = killed.reduce((n, j) => n + (j.oom_kills ?? 0), 0);
-    warnings.push(
-      `${kills} × kill sygnałem w ${killed.length} próbach${oom ? ` (${oom} × OOM kontenera — limit resources.memory_mb przekroczony; jeśli OOM wraca także przy wyższym limicie, podejrzewaj harness (CLI agenta) — np. wyciek pamięci w przypiętej wersji — zamiast dalej podnosić limit; spróbuj innej wersji harnessu albo profilu CLI)` : ""}` +
-        " — liczone także kille ukryte przez retry; kolumna kill · retry",
-    );
+    warnings.push(`${kills} × SIGKILL. Liczba prób z SIGKILL (łącznie z ponowionymi) wynosi ${killed.length}.` +
+      (oom ? ` ${oom} × OOMKilled=true. Sprawdź log jądra i pamięć maszyny silnika (bench doctor). Przy powtarzającym się OOM sprawdź też wersję harnessu.` : ""));
   }
   return { status: warnings.length ? "review" : jobs.every(j => j.phase === "done" && j.result) ? "complete" : "incomplete", timeouts: timeouts.length, warnings };
 }

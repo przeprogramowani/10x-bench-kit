@@ -70,7 +70,7 @@ import { hostname } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { findInstanceRoot, loadConfig, loadTask } from "../lib/instance.ts";
-import { cliImageTag, detectEngine, engineMemoryBytes, ensureAttemptImage, ensureBaseImage, ensureCliImage, sh } from "../lib/containers.ts";
+import { cliImageTag, detectEngine, engineMemoryBytes, ensureAttemptImage, ensureBaseImage, ensureCliImage, removeTrialContainer, trialCidFile, sh } from "../lib/containers.ts";
 import { prepareTaskImage, sanitize } from "../lib/prepare.ts";
 import { currentEvalEra, readJson, refreshRunMarker, runningMarkerState, writeRunMarker } from "../lib/matrix.ts";
 import { QUIET_HEARTBEAT_S, heartbeatAgeS, readProgress, requestStop } from "../lib/progress.ts";
@@ -705,7 +705,9 @@ async function supervise(root: string, id: string): Promise<number> {
   /** Kontener procesu bench attempt, który zginął — bez sprzątania agent pracowałby (i płacił) dalej. */
   const reapContainer = (job: Job) => {
     const marker = readJson(join(abs(job), "running.json"));
-    if (typeof marker?.container === "string" && marker.host === hostname()) sh(engine, ["rm", "-f", marker.container], { timeout: 60_000 });
+    if (typeof marker?.container === "string" && marker.host === hostname()) {
+      removeTrialContainer(engine, trialCidFile(abs(job), marker.container));
+    }
   };
 
   const launch = (job: Job, kind: "attempt" | "evaluate") => {

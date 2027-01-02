@@ -100,20 +100,17 @@ defaults:
 #   "codex:gpt-5.1-codex": { input: 1.25, output: 10, cache_read: 0.125 }
 
 # Jawne limity zasobów kontenerów — prób agenta ORAZ oceny. Limit jest
-# stemplem ery (memory_limit_mb w result.json): jego zmiana zamyka erę
-# porównywalności, więc ustaw raz, przed wynikami, których nie chcesz
-# unieważnić. Nadpisanie per zadanie: pole `memory_mb` w task.yaml.
+# stemplem ery wykonania (memory_limit_mb w attempt.json i result.json).
+# Ustal go przed pierwszą próbą. Po zmianie bench run nadal pomija
+# zachowane próby. Nadpisanie per zadanie: pole `memory_mb` w task.yaml.
 resources:
   # 6144 = mieści instalację + build dużego monorepo JS/TS. Maszyna
   # silnika potrzebuje >= limitu + zapas (podman machine set -m 8192);
   # `bench doctor` porównuje jedno z drugim, także parallel × memory_mb.
-  # Harness OpenCode potrafi sam dojść do ~6 GiB w pierwszej minucie
-  # sesji — przy próbach przez OpenCode na większym repo 6144 bywa za
-  # mało (SIGKILL z OOMKilled w signal.json). Wtedy podnieś limit (np.
-  # 12288) PRZED pierwszymi wynikami i dopasuj parallel do pamięci silnika.
-  # Jeśli OOM wraca także przy wyższym limicie, podejrzewaj harness (CLI
-  # agenta) — np. wyciek pamięci w przypiętej wersji — zamiast dalej
-  # podnosić limit; spróbuj innej wersji harnessu albo profilu CLI.
+  # OpenCode potrafi zużyć ~6 GiB na początku sesji. OOMKilled w signal.json
+  # oznacza, że silnik zgłosił OOM. Sprawdź w logu jądra, czy zabrakło pamięci
+  # całej maszynie (zmniejsz parallel), czy kontener przekroczył limit.
+  # Jeśli OOM wraca po zwiększeniu limitu, sprawdź wersję CLI agenta.
   memory_mb: 6144
 
 # Workspace każdej próby jest ZAWSZE zachowywany na dysku

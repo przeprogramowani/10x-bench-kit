@@ -50,14 +50,14 @@ export const ExecutionSchema = z.object({
 });
 
 /**
- * One SIGKILL of the agent within a trial (the first one is retried).
- * oom_killed = the engine's State.OOMKilled for that container; null =
- * unreadable (older engine, container already gone).
+ * A SIGKILL observed in the agent or its container. A killed wrapper may
+ * have no agent exit. The engine flag alone does not identify a limit.
  */
 export const SignalKillSchema = z.object({
   attempt: z.number().int().positive(),
   agent_exit: z.number().int().nullable(),
-  signal_name: z.string(),
+  container_exit: z.number().int().nullable().optional(),
+  signal_name: z.literal("SIGKILL"),
   oom_killed: z.boolean().nullable(),
 });
 export type SignalKill = z.infer<typeof SignalKillSchema>;
@@ -144,9 +144,8 @@ export const AttemptSchema = z.object({
   /** Liczba podejść (retry przy awarii providera / kill'u sygnałem). */
   attempts: z.number().int().positive(),
   /**
-   * Every SIGKILL of the agent in this trial, retried ones included. A trial
-   * that succeeded on retry still carries its first kill here. Absent =
-   * attempt from before this field.
+   * Every SIGKILL of the agent or its container, including a failed first try.
+   * Older attempts can omit this field.
    */
   signal_kills: z.array(SignalKillSchema).optional(),
   execution: ExecutionSchema.nullable(),

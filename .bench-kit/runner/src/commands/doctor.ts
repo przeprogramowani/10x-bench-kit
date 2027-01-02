@@ -211,14 +211,14 @@ export async function doctorCommand(args: string[]): Promise<number> {
           fix: "podnieś pamięć maszyny silnika do pułapu najcięższej operacji stacku z zapasem (duże monorepo JS/TS: ~8 GiB)",
         });
       } else {
-        const limitNote = configuredMb !== null ? `, limit prób/oceny: ${configuredMb} MiB (resources.memory_mb)` : ", bez jawnego limitu prób (rozważ resources.memory_mb — stempel ery i atrybucja OOM)";
+        const limitNote = configuredMb !== null ? `, limit prób/oceny: ${configuredMb} MiB (resources.memory_mb)` : ", bez jawnego limitu prób (resources.memory_mb)";
         checks.push({ name: "pamięć maszyny silnika", status: "OK", detail: `${gib.toFixed(1)} GiB${limitNote}` });
       }
       const fit = memoryFitCheck({
         engineBytes: memBytes,
         parallel: config?.defaults.parallel ?? null,
         memoryMb: configuredMb,
-        hasResults: hasResults(root),
+        hasMeasurements: hasMeasurements(root),
       });
       if (fit) checks.push(fit);
     }
@@ -565,57 +565,51 @@ function workspacePerTrialMb(attemptsDir: string): number | null {
   return Number.isFinite(mb) && mb > 0 ? mb : null;
 }
 
-/** Czy instancja ma już jakikolwiek wynik (results/<zadanie>/…/result.json). */
-export function hasResults(root: string): boolean {
-  const walk = (dir: string, depth: number): boolean => {
-    let entries;
+/** Only visit task/model/trial directories, never a saved workspace. */
+export function hasMeasurements(root: string): boolean {
+  const walk = (dir: string, depth: number, files: string[]): boolean => {
+    if (depth === 3) return files.some(file => existsSync(join(dir, file)));
     try {
-      entries = readdirSync(dir, { withFileTypes: true });
+      return readdirSync(dir, { withFileTypes: true }).some(entry =>
+        entry.isDirectory() && entry.name !== ".runs" && (depth !== 2 || /^trial-\d+/.test(entry.name)) &&
+        walk(join(dir, entry.name), depth + 1, files));
     } catch {
       return false;
     }
-    for (const entry of entries) {
-      if (entry.isFile() && entry.name === "result.json") return true;
-      if (entry.isDirectory() && depth < 4 && walk(join(dir, entry.name), depth + 1)) return true;
-    }
-    return false;
   };
-  return walk(join(root, "results"), 0);
+  return walk(join(root, "results"), 0, ["result.json"]) ||
+    walk(join(root, "attempts"), 0, ["attempt.json", "running.json"]);
 }
 
-/**
- * Preflight dopasowania pamięci: `parallel × resources.memory_mb` wobec
- * pamięci maszyny silnika. Limit per kontener to sufit, nie rezerwacja,
- * ale równoczesne piki się sumują — powyżej pamięci maszyny OOM killer
- * całej VM zabija próby bez flagi OOMKilled kontenera (nieatrybuowalne).
- * Do tego memory_mb jest stemplem ery: podnosić go trzeba przed pierwszymi
- * wynikami, nie po nich. null = brak limitu w configu albo nieznana pamięć.
- */
-export function memoryFitCheck(input: { engineBytes: number | null; parallel: number | null; memoryMb: number | null; hasResults: boolean }): CheckResult | null {
-  const { engineBytes, memoryMb, hasResults } = input;
+/** Compare configured ceilings, not reservations or a guarantee of available memory. */
+export function memoryFitCheck(input: {
+  engineBytes: number | null;
+  parallel: number | null;
+  memoryMb: number | null;
+  hasMeasurements: boolean;
+}): CheckResult | null {
+  const { engineBytes, memoryMb, hasMeasurements } = input;
   const parallel = input.parallel ?? 1;
   if (engineBytes === null || memoryMb === null) return null;
   const engineMb = Math.floor(engineBytes / 1024 ** 2);
   const totalMb = parallel * memoryMb;
-  const era = hasResults
-    ? "resources.memory_mb jest stemplem ery, a wyniki już istnieją — jego zmiana zamknie erę i wymusi powtórzenie prób; bezpieczniej zmniejszyć równoległość"
-    : "resources.memory_mb jest stemplem ery — jeśli trzeba go podnieść, zrób to teraz, zanim powstaną pierwsze wyniki (później zmiana zamyka erę)";
+  const name = "równoległość × limit pamięci";
+  const era = hasMeasurements
+    ? "Limit pamięci to stempel ery wykonania. Są już wyniki lub próby. Zmiana limitu wpływa na porównywalność, a bench run pomija zachowane próby."
+    : "Limit pamięci to stempel ery wykonania. Ustal go przed pierwszą próbą.";
   if (totalMb > engineMb) {
-    const fits = Math.max(1, Math.floor(engineMb / memoryMb));
+    const fits = Math.floor(engineMb / memoryMb);
+    const fix = fits === 0
+      ? "Nawet jedna próba ma limit większy niż pamięć maszyny. Zwiększ pamięć maszyny silnika lub obniż limit."
+      : `Zmniejsz defaults.parallel / bench run --parallel do ${fits} albo zwiększ pamięć maszyny silnika.`;
     return {
-      name: "równoległość × limit pamięci",
+      name,
       status: "WARN",
-      detail:
-        `defaults.parallel ${parallel} × resources.memory_mb ${memoryMb} MiB = ${totalMb} MiB > pamięć maszyny silnika ${engineMb} MiB — ` +
-        "równoczesne piki grożą OOM całej maszyny silnika (SIGKILL bez OOMKilled kontenera, nieatrybuowalny)",
-      fix: `zmniejsz defaults.parallel / bench run --parallel do ${fits} albo podnieś pamięć maszyny silnika; ${era}`,
+      detail: `defaults.parallel ${parallel} × resources.memory_mb ${memoryMb} MiB = ${totalMb} MiB > pamięć maszyny silnika ${engineMb} MiB. Ryzyko OOM maszyny silnika.`,
+      fix: `${fix} ${era}`,
     };
   }
-  return {
-    name: "równoległość × limit pamięci",
-    status: "OK",
-    detail: `${parallel} × ${memoryMb} MiB = ${totalMb} MiB ≤ ${engineMb} MiB${hasResults ? "" : `; ${era}`}`,
-  };
+  return { name, status: "OK", detail: `${parallel} × ${memoryMb} MiB = ${totalMb} MiB ≤ ${engineMb} MiB. ${era}` };
 }
 
 /** Jak podnieść pamięć maszyny silnika — colima ma własną komendę. */

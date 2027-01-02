@@ -208,13 +208,36 @@ export function signalFromExit(exitCode: number): { signal: number; name: string
   return { signal, name: SIGNAL_NAMES[signal] ?? `SIG${signal}`, likely_oom: signal === 9 };
 }
 
-/**
- * Flaga OOM silnika dla zakończonego kontenera (`State.OOMKilled` —
- * docker i podman). true = jądro zabiło proces w cgroupie kontenera
- * OOM killerem; false = silnik nie widział OOM w kontenerze; null = nie
- * da się odczytać (kontener już usunięty, inny silnik, błąd). Kontener
- * próby nie startuje z --rm właśnie po to, żeby dało się to odczytać.
- */
+/** Keep the engine-written ID outside the writable /bench/out mount. */
+export function trialCidFile(trialDir: string, container: string): string {
+  const suffix = basename(container).slice(-36);
+  return join(dirname(trialDir), `.${basename(trialDir)}-${suffix}.cid.tmp`);
+}
+
+/** A name conflict or failed create leaves no ID. Never fall back to the name. */
+export function trialContainerId(cidFile: string): string | null {
+  try {
+    const id = readFileSync(cidFile, "utf8").trim();
+    return /^[0-9a-f]{64}$/.test(id) ? id : null;
+  } catch {
+    return null;
+  }
+}
+
+export function removeTrialContainer(engine: string, cidFile: string): void {
+  const id = trialContainerId(cidFile);
+  if (id && sh(engine, ["rm", "-f", id], { timeout: 60_000 }).status !== 0) {
+    console.error(`warn: nie udało się usunąć kontenera próby ${id}. Sprawdź ${engine} ps -a`);
+    return;
+  }
+  try {
+    rmSync(cidFile, { force: true });
+  } catch {
+    console.error(`warn: nie udało się usunąć pliku ID kontenera ${cidFile}`);
+  }
+}
+
+/** The engine reports an OOM event for the container, without identifying its cause. */
 export function containerOomKilled(engine: string, container: string): boolean | null {
   const result = sh(engine, ["inspect", "--format", "{{.State.OOMKilled}}", container], { timeout: 30_000 });
   if (result.status !== 0) return null;
@@ -223,55 +246,28 @@ export function containerOomKilled(engine: string, container: string): boolean |
 }
 
 export interface KillDiagnosis {
-  /** container_oom = OOMKilled; not_container_oom = SIGKILL bez flagi OOM; unknown = flaga nieznana. */
-  cause: "container_oom" | "not_container_oom" | "unknown";
-  /** Krótko, do linii logu (retry, porażka po retry, powód w bench run status). */
+  cause: "oom_reported" | "oom_not_reported" | "unknown";
   summary: string;
-  /** Co zrobić — trafia do signal.json. */
   hint: string;
 }
 
-/**
- * Przyczyna SIGKILL-a agenta z flagi OOM kontenera. Zamiast "prawdopodobnie
- * OOM" mówi wprost: przekroczony limit resources.memory_mb (podnieś go) albo
- * kill spoza limitu kontenera (podnoszenie memory_mb nie pomoże).
- */
+/** State.OOMKilled is container-wide. On cgroup v2 it can include a host OOM. */
 export function killDiagnosis(oomKilled: boolean | null, memoryMb: number | null): KillDiagnosis {
-  if (oomKilled === true) {
-    if (memoryMb === null) {
-      return {
-        cause: "container_oom",
-        summary: "OOM w kontenerze bez jawnego limitu (OOMKilled) — skończyła się pamięć maszyny silnika",
-        hint: "ustaw resources.memory_mb (atrybucja OOM, stempel ery — przed pierwszymi wynikami) i sprawdź pamięć maszyny silnika: bench doctor",
-      };
-    }
-    return {
-      cause: "container_oom",
-      summary: `kontener przekroczył limit pamięci resources.memory_mb = ${memoryMb} MiB (OOMKilled)`,
-      hint:
-        `podnieś resources.memory_mb (albo memory_mb w task.yaml) powyżej ${memoryMb} MiB — limit nie mieści szczytu harnessu i projektu. ` +
-        "memory_mb jest stemplem ery: zmiana przy istniejących wynikach zamyka erę, więc ustaw go przed pierwszymi wynikami. " +
-        "Równoległość × memory_mb musi zmieścić się w pamięci maszyny silnika (bench doctor); w razie potrzeby zmniejsz --parallel. " +
-        "Jeśli OOM wraca także przy wyższym limicie, podejrzewaj harness (CLI agenta) — np. wyciek pamięci w przypiętej wersji — zamiast dalej podnosić limit; spróbuj innej wersji harnessu albo innego profilu CLI",
-    };
-  }
-  if (oomKilled === false) {
-    return {
-      cause: "not_container_oom",
-      summary: "SIGKILL bez OOM kontenera (OOMKilled=false) — to nie limit resources.memory_mb",
-      hint:
-        "kill spoza limitu kontenera: OOM killer całej maszyny silnika (za mało pamięci VM na parallel × memory_mb) albo proces zabity z zewnątrz; " +
-        "sprawdź bench doctor i log jądra maszyny silnika — samo podniesienie memory_mb tego nie naprawi",
-    };
-  }
-  return {
-    cause: "unknown",
-    summary: "prawdopodobnie OOM (flaga OOM kontenera nieznana)",
-    hint:
-      memoryMb !== null
-        ? `SIGKILL przy limicie ${memoryMb} MiB — podnieś resources.memory_mb / task.memory_mb albo zapiecz środowisko polem prepare w task.yaml`
-        : "SIGKILL bez jawnego limitu — najpewniej OOM killer maszyny silnika; ustaw resources.memory_mb (atrybucja) i sprawdź pamięć maszyny (bench doctor)",
-  };
+  const limit = memoryMb === null ? "bez jawnego limitu" : `limit próby ${memoryMb} MiB`;
+  const cause = oomKilled === true ? "oom_reported" : oomKilled === false ? "oom_not_reported" : "unknown";
+  const observation = oomKilled === true
+    ? "silnik zgłosił OOM w kontenerze (OOMKilled=true)"
+    : oomKilled === false
+      ? "silnik nie zgłosił OOM (OOMKilled=false)"
+      : "nie udało się odczytać OOMKilled";
+  const check = "Sprawdź log jądra maszyny silnika i bench doctor. Przy braku pamięci całej maszyny zmniejsz --parallel lub zwiększ pamięć maszyny.";
+  const hint = oomKilled !== true
+    ? `Sprawdź też, czy proces został zatrzymany z zewnątrz. ${check}`
+    : memoryMb === null
+      ? `${check} Próba nie miała jawnego limitu pamięci.`
+      : `${check} Dopiero gdy log potwierdzi przekroczenie limitu próby, rozważ zmianę memory_mb w task.yaml lub resources.memory_mb. ` +
+        "Zmiana wpływa na porównywalność prób. Jeśli OOM wraca po zwiększeniu limitu, sprawdź wersję harnessu i możliwy wyciek pamięci.";
+  return { cause, summary: `${observation}, ${limit}`, hint };
 }
 
 /**
