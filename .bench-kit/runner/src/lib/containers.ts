@@ -208,6 +208,68 @@ export function signalFromExit(exitCode: number): { signal: number; name: string
   return { signal, name: SIGNAL_NAMES[signal] ?? `SIG${signal}`, likely_oom: signal === 9 };
 }
 
+/** Keep the engine-written ID outside the writable /bench/out mount. */
+export function trialCidFile(trialDir: string, container: string): string {
+  const suffix = basename(container).slice(-36);
+  return join(dirname(trialDir), `.${basename(trialDir)}-${suffix}.cid.tmp`);
+}
+
+/** A name conflict or failed create leaves no ID. Never fall back to the name. */
+export function trialContainerId(cidFile: string): string | null {
+  try {
+    const id = readFileSync(cidFile, "utf8").trim();
+    return /^[0-9a-f]{64}$/.test(id) ? id : null;
+  } catch {
+    return null;
+  }
+}
+
+export function removeTrialContainer(engine: string, cidFile: string): void {
+  const id = trialContainerId(cidFile);
+  if (id && sh(engine, ["rm", "-f", id], { timeout: 60_000 }).status !== 0) {
+    console.error(`warn: nie udało się usunąć kontenera próby ${id}. Sprawdź ${engine} ps -a`);
+    return;
+  }
+  try {
+    rmSync(cidFile, { force: true });
+  } catch {
+    console.error(`warn: nie udało się usunąć pliku ID kontenera ${cidFile}`);
+  }
+}
+
+/** The engine reports an OOM event for the container, without identifying its cause. */
+export function containerOomKilled(engine: string, container: string): boolean | null {
+  const result = sh(engine, ["inspect", "--format", "{{.State.OOMKilled}}", container], { timeout: 30_000 });
+  if (result.status !== 0) return null;
+  const value = (result.stdout ?? "").trim();
+  return value === "true" ? true : value === "false" ? false : null;
+}
+
+export interface KillDiagnosis {
+  cause: "oom_reported" | "oom_not_reported" | "unknown";
+  summary: string;
+  hint: string;
+}
+
+/** State.OOMKilled is container-wide. On cgroup v2 it can include a host OOM. */
+export function killDiagnosis(oomKilled: boolean | null, memoryMb: number | null): KillDiagnosis {
+  const limit = memoryMb === null ? "bez jawnego limitu" : `limit próby ${memoryMb} MiB`;
+  const cause = oomKilled === true ? "oom_reported" : oomKilled === false ? "oom_not_reported" : "unknown";
+  const observation = oomKilled === true
+    ? "silnik zgłosił OOM w kontenerze (OOMKilled=true)"
+    : oomKilled === false
+      ? "silnik nie zgłosił OOM (OOMKilled=false)"
+      : "nie udało się odczytać OOMKilled";
+  const check = "Sprawdź log jądra maszyny silnika i bench doctor. Przy braku pamięci całej maszyny zmniejsz --parallel lub zwiększ pamięć maszyny.";
+  const hint = oomKilled !== true
+    ? `Sprawdź też, czy proces został zatrzymany z zewnątrz. ${check}`
+    : memoryMb === null
+      ? `${check} Próba nie miała jawnego limitu pamięci.`
+      : `${check} Dopiero gdy log potwierdzi przekroczenie limitu próby, rozważ zmianę memory_mb w task.yaml lub resources.memory_mb. ` +
+        "Zmiana wpływa na porównywalność prób. Jeśli OOM wraca po zwiększeniu limitu, sprawdź wersję harnessu i możliwy wyciek pamięci.";
+  return { cause, summary: `${observation}, ${limit}`, hint };
+}
+
 /**
  * OOM narzędzia budowania WEWNĄTRZ kontenera guarda: kontener kończy się
  * normalnie (guard zwraca exit 1), ale padł kompilator/linker Go albo

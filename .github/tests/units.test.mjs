@@ -2378,3 +2378,216 @@ test("executive: a single model — measured, nothing to compare; unknown cost i
   assert.match(pl.text, /Zmierzono jeden model/);
   assert.throws(() => execFileSync(process.execPath, [ANALYSIS, "--root", root, "--exec", join(root, "x.html"), "--lang", "de"], { stdio: "pipe" }));
 });
+
+test("kill diagnosis: distinguish engine observations from the cause of memory pressure", async () => {
+  const { killDiagnosis, containerOomKilled } = await lib("containers.ts");
+  assert.equal(containerOomKilled("bench-no-such-engine", "bench-x"), null);
+  const oom = killDiagnosis(true, 6144);
+  assert.equal(oom.cause, "oom_reported");
+  assert.match(oom.summary, /OOMKilled=true.*6144 MiB/);
+  assert.match(oom.hint, /log.*jądra/);
+  assert.match(oom.hint, /harness/);
+  assert.doesNotMatch(oom.summary, /przekroczył|przekroczony/);
+  const external = killDiagnosis(false, 6144);
+  assert.equal(external.cause, "oom_not_reported");
+  assert.match(external.summary, /OOMKilled=false/);
+  assert.doesNotMatch(external.summary, /to nie limit/);
+  assert.match(killDiagnosis(true, null).summary, /bez jawnego limitu/);
+  assert.equal(killDiagnosis(null, 6144).cause, "unknown");
+});
+
+test("trial containers: preserve a unique suffix for ambiguous and truncated names", async () => {
+  const { containerName } = await lib("progress.ts");
+  assert.notEqual(containerName("demo-x", "model", 1, 1), containerName("demo", "x-model", 1, 1));
+  const long = () => containerName("task".repeat(80), "model", 1, 1);
+  assert.notEqual(long(), long());
+  assert.ok(long().length <= 200);
+});
+
+// Execute the real attempt loop without Docker, a provider, or a network connection.
+function runTrialFixture(scenario) {
+  const root = planInstance();
+  const docker = join(root, ".bench-kit", "docker");
+  mkdirSync(docker);
+  for (const file of ["Dockerfile", "cli.Dockerfile"]) writeFileSync(join(docker, file), "FROM scratch\n");
+  writeFileSync(join(docker, "opencode.version"), "1.18.3\n");
+  const engine = join(root, "fake-engine");
+  const id = "a".repeat(64);
+  writeFileSync(engine, `#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+case "$1" in
+  info|image) exit 0 ;;
+  inspect)
+    echo "$*" >> control.log
+    if [ "$SCENARIO" = external ]; then echo false; else echo true; fi
+    exit 0 ;;
+  rm) echo "$*" >> control.log; exit 0 ;;
+  run) ;;
+  *) exit 99 ;;
+esac
+case "$*" in *start-sha*) echo ${"a".repeat(40)}; exit 0 ;; esac
+echo run >> runs.log
+cid=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --cidfile) cid="$2" ;;
+    --rm) exit 99 ;;
+    *:/bench/out) out="\${1%:/bench/out}" ;;
+  esac
+  shift
+done
+[ "$SCENARIO" != conflict ] || exit 125
+[ -z "$cid" ] || echo ${id} > "$cid"
+[ "$SCENARIO" != container ] || exit 137
+[ "$SCENARIO" != error ] || exit 1
+code=137
+timeout=false
+if [ "$SCENARIO" = timeout ]; then timeout=true; fi
+if [ "$SCENARIO" = segv ]; then code=139; fi
+if [ "$SCENARIO" = retry ] && [ -f second ]; then
+  cp "$out/running.json" live.json
+  code=0
+fi
+touch second
+printf '{"agent_exit":%s,"timed_out":%s,"wall_duration_s":3}\\n' "$code" "$timeout" > "$out/execution.json"
+`, { mode: 0o755 });
+  const result = benchCli(["attempt", "--root", root, "--engine", engine, "--prepared", "--smoke"], { SCENARIO: scenario });
+  const trial = join(root, "attempts", "demo-hello-bench", "openrouter-openai-gpt-6.1-sol", "trial-1");
+  const read = path => JSON.parse(readFileSync(path, "utf8"));
+  assert.equal(result.status, ["retry", "timeout"].includes(scenario) ? 0 : 1, result.stdout + result.stderr);
+  const lines = name => existsSync(join(root, name)) ? readFileSync(join(root, name), "utf8").trim().split("\n") : [];
+  return {
+    attempt: read(join(trial, "attempt.json")), runs: lines("runs.log").length,
+    signal: existsSync(join(trial, "signal.json")) ? read(join(trial, "signal.json")) : null,
+    live: existsSync(join(root, "live.json")) ? read(join(root, "live.json")) : null,
+    control: lines("control.log"), id,
+  };
+}
+
+test("trial containers: a failed create must never inspect or remove another container", { skip: process.platform === "win32" }, () => {
+  const { attempt, control } = runTrialFixture("conflict");
+  assert.equal(attempt.failure_kind, "container");
+  assert.deepEqual(control, []);
+});
+
+test("trial containers: OOM before execution.json survives without an extra paid retry", { skip: process.platform === "win32" }, async () => {
+  const { attempt, signal, control, id, runs } = runTrialFixture("container");
+  assert.equal(runs, 1);
+  assert.deepEqual(control, ["inspect --format {{.State.OOMKilled}} " + id, "rm -f " + id]);
+  assert.equal(attempt.infra_failure, true);
+  assert.equal(attempt.resource_kill, true);
+  assert.equal(attempt.execution, null);
+  assert.equal(signal.agent_exit, null);
+  assert.equal(signal.container_exit, 137);
+  assert.equal(signal.cause, "oom_reported");
+  assert.match(signal.summary, /OOMKilled=true/);
+  const { trialKillCounts } = await lib("queue.ts");
+  assert.deepEqual(trialKillCounts(attempt), { kills: 1, oom_kills: 1, retries: 0 });
+});
+
+test("trial containers: an engine OOM flag cannot turn a timeout or exit 1 into SIGKILL", { skip: process.platform === "win32" }, () => {
+  for (const scenario of ["timeout", "error"]) {
+    const { attempt, signal, runs } = runTrialFixture(scenario);
+    assert.equal(runs, 1);
+    assert.equal(signal, null);
+    assert.equal(attempt.failure_kind, scenario === "timeout" ? "timeout" : "container");
+    assert.deepEqual(attempt.signal_kills, []);
+  }
+});
+
+test("trial containers: a SIGKILL without an OOM event stays unconfirmed", { skip: process.platform === "win32" }, async () => {
+  const { trialKillCounts } = await lib("queue.ts");
+  const { attempt, signal } = runTrialFixture("external");
+  assert.equal(signal.cause, "oom_not_reported");
+  assert.equal(signal.likely_oom, false);
+  assert.deepEqual(trialKillCounts(attempt), { kills: 2, oom_kills: 0, retries: 1 });
+});
+
+test("trial containers: SIGSEGV stays diagnostic but never increments SIGKILL counters", { skip: process.platform === "win32" }, () => {
+  const { attempt, signal } = runTrialFixture("segv");
+  assert.equal(signal.signal_name, "SIGSEGV");
+  assert.equal(attempt.infra_failure, true);
+  assert.deepEqual(attempt.signal_kills, []);
+});
+
+test("trial containers: OOM counts agree during retry and after success", { skip: process.platform === "win32" }, async () => {
+  const { trialKillCounts } = await lib("queue.ts");
+  const { attempt, live } = runTrialFixture("retry");
+  assert.equal(attempt.infra_failure, false);
+  assert.deepEqual(trialKillCounts(live), { kills: 1, oom_kills: 1, retries: 1 });
+  assert.deepEqual(trialKillCounts(attempt), trialKillCounts(live));
+});
+
+test("bench run: kill · retry column counts kills hidden by the retry, in the table, health and --json", async () => {
+  const { trialKillCounts, killRetryCell, runHealth } = await lib("queue.ts");
+  const { renderRun } = await command("run.ts");
+  // Killed once (OOM), passed on retry: the attempt is not excluded but the kill shows.
+  const retried = trialKillCounts({ attempts: 2, signal_kills: [{ attempt: 1, agent_exit: 137, signal_name: "SIGKILL", oom_killed: true }] });
+  assert.deepEqual(retried, { kills: 1, oom_kills: 1, retries: 1 });
+  assert.equal(killRetryCell(retried), "1 OOM · 1");
+  // Killed twice, once without the OOM flag.
+  const twice = trialKillCounts({ attempts: 2, signal_kills: [{ signal_name: "SIGKILL", oom_killed: true }, { signal_name: "SIGKILL", oom_killed: false }] });
+  assert.equal(killRetryCell(twice), "2 (1 OOM) · 1");
+  // Provider retry without a kill; clean trial; older attempt without the field.
+  assert.equal(killRetryCell(trialKillCounts({ attempts: 2 })), "0 · 1");
+  assert.equal(killRetryCell(trialKillCounts({ attempts: 1, signal_kills: [] })), "");
+  assert.equal(killRetryCell(trialKillCounts({ attempts: 1 })), "");
+  // In progress: running.json carries kills so far and the current attempt.
+  assert.deepEqual(trialKillCounts({ attempt: 2, kills: 1 }), { kills: 1, oom_kills: 0, retries: 1 });
+
+  assert.equal(trialKillCounts({ signal_kills: [{ signal_name: "SIGABRT", oom_killed: true }] }).kills, 0);
+  const base = { task: "t", model: "m", identity: undefined, phase: "done", reason: null, queued_at: "", started_at: null, finished_at: null, eval_started_at: null,
+    cost_usd: 0.1, live: null, heartbeat_age_s: null, result: { passed: true, total: 80, pass_reason: "ok" }, dir: "attempts/t/m/trial-1", timeout_s: 60, memory_mb: 6144 };
+  const jobs = [{ ...base, id: "a", trial: 1, ...retried }, { ...base, id: "b", trial: 2 }];
+  const health = runHealth(jobs);
+  assert.equal(health.status, "review");
+  assert.match(health.warnings.join("\n"), /1 × SIGKILL.*1 × OOMKilled=true/);
+  const unlimited = runHealth([{ ...jobs[0], memory_mb: null }]);
+  assert.doesNotMatch(unlimited.warnings.join("\n"), /przekroczony|resources.memory_mb/);
+  const run = { id: "r1", status: "done", host: "h", created_at: new Date().toISOString(), options: { parallel: 1, eval_parallel: 1, budget_usd: null }, jobs, spent_usd: 0.2, live_usd: 0, breaker: null, stop_reason: null };
+  const table = renderRun(run, "finished");
+  assert.match(table, /kill · retry/);
+  assert.match(table, /t × m × 1 .*1 OOM · 1/);
+  // --json serializes the job as is.
+  assert.equal(JSON.parse(JSON.stringify(jobs[0])).kills, 1);
+});
+
+test("doctor: parallel × memory_mb above engine memory warns, with the era note", async () => {
+  const { memoryFitCheck, hasMeasurements } = await command("doctor.ts");
+  const GiB = 1024 ** 3;
+  const over = memoryFitCheck({ engineBytes: 15.6 * GiB, parallel: 2, memoryMb: 12288, hasMeasurements: false });
+  assert.equal(over.status, "WARN");
+  assert.match(over.detail, /2 × resources\.memory_mb 12288 MiB = 24576 MiB > pamięć maszyny silnika 15974 MiB/);
+  assert.match(over.fix, /--parallel do 1/);
+  assert.match(over.fix, /przed pierwszą próbą/);
+  const withResults = memoryFitCheck({ engineBytes: 15.6 * GiB, parallel: 2, memoryMb: 12288, hasMeasurements: true });
+  assert.match(withResults.fix, /zachowane próby/);
+  const fits = memoryFitCheck({ engineBytes: 15.6 * GiB, parallel: 2, memoryMb: 6144, hasMeasurements: false });
+  assert.equal(fits.status, "OK");
+  assert.match(fits.detail, /przed pierwszą próbą/);
+  assert.match(memoryFitCheck({ engineBytes: 15.6 * GiB, parallel: 1, memoryMb: 6144, hasMeasurements: true }).detail, /ery/);
+  assert.equal(memoryFitCheck({ engineBytes: null, parallel: 2, memoryMb: 6144, hasMeasurements: false }), null);
+  assert.equal(memoryFitCheck({ engineBytes: 16 * GiB, parallel: 2, memoryMb: null, hasMeasurements: false }), null);
+
+  const single = memoryFitCheck({ engineBytes: 4 * GiB, parallel: 1, memoryMb: 6144, hasMeasurements: true });
+  assert.doesNotMatch(single.fix, /równoległość|--parallel/);
+  assert.match(single.fix, /pamięć maszyny/);
+  const root = tempDir("bench-doctor-results-");
+  assert.equal(hasMeasurements(root), false);
+  mkdirSync(join(root, "results", "t", "m", "trial-1"), { recursive: true });
+  assert.equal(hasMeasurements(root), false);
+  writeFileSync(join(root, "results", "t", "m", "trial-1", "result.json"), "{}");
+  assert.equal(hasMeasurements(root), true);
+
+  const pending = tempDir("bench-doctor-attempts-");
+  const trial = join(pending, "attempts", "t", "m", "trial-1");
+  mkdirSync(join(trial, "workspace"), { recursive: true });
+  writeFileSync(join(trial, "workspace", "attempt.json"), "{}");
+  assert.equal(hasMeasurements(pending), false);
+  writeFileSync(join(trial, "attempt.json"), "{}");
+  assert.equal(hasMeasurements(pending), true);
+  const saved = memoryFitCheck({ engineBytes: 16 * GiB, parallel: 1, memoryMb: 6144, hasMeasurements: hasMeasurements(pending) });
+  assert.match(saved.detail, /zachowane próby/);
+  assert.doesNotMatch(saved.detail, /wymusi|zrób to teraz/);
+});

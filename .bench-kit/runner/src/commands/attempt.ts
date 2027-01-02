@@ -70,7 +70,11 @@ import { hostname } from "node:os";
 import { randomUUID } from "node:crypto";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { findInstanceRoot, loadConfig, loadTask } from "../lib/instance.ts";
-import { attemptImageTag, baseImageTag, cliImageTag, detectEngine, engineMemoryBytes, ensureAttemptImage, ensureBaseImage, ensureCliImage, imageId, resourceLimitArgs, sh, shAsync, signalFromExit } from "../lib/containers.ts";
+import {
+  attemptImageTag, baseImageTag, cliImageTag, detectEngine, engineMemoryBytes,
+  ensureAttemptImage, ensureBaseImage, ensureCliImage, imageId, resourceLimitArgs, sh, shAsync,
+  containerOomKilled, killDiagnosis, removeTrialContainer, signalFromExit, trialCidFile, trialContainerId,
+} from "../lib/containers.ts";
 import { hashTaskDir } from "../lib/era.ts";
 import { toolchainFingerprint } from "../lib/environment.ts";
 import { writeRunMarker } from "../lib/matrix.ts";
@@ -104,7 +108,7 @@ import {
   type Catalog,
   type ResolvedPrice,
 } from "../lib/pricing.ts";
-import { ATTEMPT_FORMAT_VERSION } from "../schemas/attempt.ts";
+import { ATTEMPT_FORMAT_VERSION, type SignalKill } from "../schemas/attempt.ts";
 import { antigravityQuota } from "../lib/antigravity-quota.ts";
 import { archiveInterruption, type Interruption } from "../lib/quota.ts";
 import { loadFinalEvent, reclassifyStalledAttempt } from "../lib/reclassify.ts";
@@ -769,6 +773,8 @@ export async function attemptCommand(args: string[]): Promise<number> {
       let stopped: StopRequest | null = null;
       let quota: Interruption | null = null;
       let attempts = 0;
+      // Only SIGKILL contributes to the counters. Other signals still have their own diagnostics.
+      const kills: SignalKill[] = [];
       const runningPath = join(trialDir, "running.json");
       for (;;) {
         attempts++;
@@ -779,8 +785,9 @@ export async function attemptCommand(args: string[]): Promise<number> {
           break;
         }
         const container = containerName(name, model, trial, attempts);
+        const cidFile = trialCidFile(trialDir, container);
         const marker = readJsonFile<Record<string, unknown>>(runningPath);
-        if (marker) writeJsonAtomic(runningPath, { ...marker, container, attempt: attempts });
+        if (marker) writeJsonAtomic(runningPath, { ...marker, container, attempt: attempts, kills: kills.length, signal_kills: kills });
         console.log(`trial:  ${label} …`);
         // Puls próby (heartbeat.json z kontenera) → progress.json z kosztem;
         // stop.json → SIGINT do agenta, po STOP_GRACE_S kill kontenera.
@@ -799,41 +806,52 @@ export async function attemptCommand(args: string[]): Promise<number> {
             }
             const stop = readStopRequest(trialDir) ?? (stalledFor !== null ? { reason: "zawieszenie harnessu" } : null);
             if (!stop) return;
+            const id = trialContainerId(cidFile);
+            if (!id) return;
             if (stopSentAt === null) {
-              if (sh(engine, stopAgentArgs(container), { timeout: 30_000 }).status === 0) {
+              if (sh(engine, stopAgentArgs(id), { timeout: 30_000 }).status === 0) {
                 stopSentAt = Date.now();
                 console.log(`trial:  ${label} — zatrzymywanie (${stop.reason}): SIGINT do agenta`);
               }
             } else if (Date.now() - stopSentAt > STOP_GRACE_S * 1000) {
-              sh(engine, ["kill", container], { timeout: 30_000 });
+              sh(engine, ["kill", id], { timeout: 30_000 });
             }
           } catch {
             // puls nie może przerwać próby
           }
         }, PROGRESS_INTERVAL_MS);
-        const result = await shAsync(
-          engine,
-          [
-            "run",
-            "--rm",
-            "--name",
-            container,
-            "-v",
-            `${trialDir}:/bench/out`,
-            ...limitArgs,
-            ...envArgs,
-            ...subscriptionArgs(harness),
-            ...(trialEnv ? ["-e", "OPENCODE_CONFIG_CONTENT"] : []),
-            runImage,
-            "/bench/trial.sh",
-            String(task.timeout_s),
-            harness.harness,
-            harness.route,
-            harness.cliModel,
-          ],
-          { timeout: (task.timeout_s + 300) * 1000, ...(trialEnv ? { env: trialEnv } : {}) },
-        );
-        clearInterval(watch);
+        let result;
+        let oomKilled: boolean | null;
+        try {
+          result = await shAsync(
+            engine,
+            [
+              "run",
+              "--name",
+              container,
+              "--cidfile",
+              cidFile,
+              "-v",
+              `${trialDir}:/bench/out`,
+              ...limitArgs,
+              ...envArgs,
+              ...subscriptionArgs(harness),
+              ...(trialEnv ? ["-e", "OPENCODE_CONFIG_CONTENT"] : []),
+              runImage,
+              "/bench/trial.sh",
+              String(task.timeout_s),
+              harness.harness,
+              harness.route,
+              harness.cliModel,
+            ],
+            { timeout: (task.timeout_s + 300) * 1000, ...(trialEnv ? { env: trialEnv } : {}) },
+          );
+          const id = trialContainerId(cidFile);
+          oomKilled = id ? containerOomKilled(engine, id) : null;
+        } finally {
+          clearInterval(watch);
+          removeTrialContainer(engine, cidFile);
+        }
         stopped = readStopRequest(trialDir);
 
         const executionPath = join(trialDir, "execution.json");
@@ -855,8 +873,21 @@ export async function attemptCommand(args: string[]): Promise<number> {
           providerError = false;
           harnessFailure = `zawieszenie — brak aktywności harnessu (log, zdarzenia, tokeny) przez ${Math.round(stalledFor / 60)} min`;
         }
-        // Zatrzymana próba kończy się SIGINT-em (exit 130) — to nie kill zasobowy.
-        const signal = !infraFailure && !providerError && !stopped && stalledFor === null && outcome && !outcome.timed_out ? signalFromExit(outcome.agent_exit) : null;
+        // A killed wrapper can leave no execution.json. Keep the infrastructure
+        // failure policy (no extra paid retry) and record what the engine saw.
+        const interrupted = stopped || stalledFor !== null || execution?.timed_out || execution?.stopped_after_result;
+        const containerExit = result.status;
+        const containerKill = !interrupted && infraFailure && containerExit === 137;
+        const signal = containerKill ? signalFromExit(containerExit)
+          : !interrupted && !infraFailure && !providerError && outcome ? signalFromExit(outcome.agent_exit) : null;
+        const lastKill = signal?.signal === 9 ? killDiagnosis(oomKilled, memoryMb) : null;
+        if (signal?.signal === 9) {
+          kills.push({
+            attempt: attempts, agent_exit: containerKill ? null : outcome?.agent_exit ?? null,
+            signal_name: "SIGKILL", oom_killed: oomKilled,
+            ...(containerKill ? { container_exit: result.status } : {}),
+          });
+        }
         if (stopped) {
           stoppedCount++;
           console.error(
@@ -890,7 +921,7 @@ export async function attemptCommand(args: string[]): Promise<number> {
         }
         // A rejected login will not fix itself: no retry (for agy it would be a second full timeout).
         const authRejected = harnessFailure !== null && detectAuthFailure(trialDir, harness) !== null;
-        if ((providerError || harnessFailure || signal) && attempts === 1 && !authRejected) {
+        if (!infraFailure && (providerError || harnessFailure || signal) && attempts === 1 && !authRejected) {
           const kind = providerError ? "provider-error" : harnessFailure ? "harness-error" : "signal-kill";
           const archive = join(trialDir, `${kind}-attempt-${attempts}`);
           mkdirSync(archive);
@@ -903,14 +934,13 @@ export async function attemptCommand(args: string[]): Promise<number> {
             ? "awaria providera (5xx/429 w agent.log)"
             : harnessFailure
             ? `awaria harnessu — ${harnessFailure}`
-            : `agent zabity sygnałem (exit ${execution?.agent_exit} = ${signal?.name}${signal?.likely_oom ? ", prawdopodobnie OOM" : ""})`;
+            : `agent zabity sygnałem (exit ${execution?.agent_exit} = ${signal?.name}${lastKill ? `, ${lastKill.summary}` : ""})`;
           console.error(`trial:  ${label} — ${why}, retry próby; pierwsze podejście: ${archive}`);
           continue;
         }
         if (signal) {
-          // Zabita także po retry: nieinterpretowalna — infra_failure
-          // wyłącza ją z oceny (bench evaluate pomija), zamiast wliczać
-          // zero albo przypadkowy wynik do median.
+          // Preserve both the engine log and the diagnosis when the wrapper itself died.
+          if (containerKill) writeFileSync(join(trialDir, "container.log"), result.stdout + result.stderr);
           resourceKill = true;
           resourceKills++;
           const logPath = join(trialDir, "agent.log");
@@ -919,16 +949,17 @@ export async function attemptCommand(args: string[]): Promise<number> {
             join(trialDir, "signal.json"),
             JSON.stringify(
               {
-                agent_exit: execution?.agent_exit,
+                agent_exit: containerKill ? null : execution?.agent_exit,
+                ...(containerKill ? { container_exit: result.status } : {}),
                 signal: signal.signal,
                 signal_name: signal.name,
-                likely_oom: signal.likely_oom,
+                likely_oom: signal.signal === 9 && oomKilled !== false,
+                oom_killed: oomKilled,
+                cause: lastKill?.cause ?? null,
                 memory_limit_mb: memoryMb,
-                hint: signal.likely_oom
-                  ? memoryMb !== null
-                    ? `SIGKILL przy limicie ${memoryMb} MiB — podnieś resources.memory_mb / task.memory_mb albo zapiecz środowisko polem prepare w task.yaml`
-                    : "SIGKILL bez jawnego limitu — najpewniej OOM killer maszyny silnika; ustaw resources.memory_mb (atrybucja) i sprawdź pamięć maszyny (bench doctor)"
-                  : "kod sygnałowy bez timeoutu — sprawdź agent.log i stabilność środowiska",
+                kills,
+                summary: lastKill?.summary ?? null,
+                hint: lastKill?.hint ?? "kod sygnałowy bez timeoutu — sprawdź agent.log i stabilność środowiska",
                 agent_log_tail: logTail,
               },
               null,
@@ -936,12 +967,14 @@ export async function attemptCommand(args: string[]): Promise<number> {
             ) + "\n",
           );
           console.error(
-            `trial:  ${label} — ZABITA sygnałem ${signal.name} także po retry (${signal.likely_oom ? "prawdopodobnie OOM" : "przyczyna nieznana"}); ` +
-              `próba nieinterpretowalna, wyłączona z oceny; diagnostyka: ${trialDir}/signal.json`,
+            `trial:  ${label} — ${containerKill ? "kontener" : "agent"} zakończony sygnałem ${signal.name}${attempts > 1 ? " po retry" : ""} (${lastKill?.summary ?? "przyczyna nieznana"}); ` +
+              `próba nieinterpretowalna, wyłączona z oceny; ${lastKill ? `${lastKill.hint}; ` : ""}diagnostyka: ${trialDir}/signal.json`,
           );
         } else if (infraFailure) {
           failures++;
-          writeFileSync(join(trialDir, "container.log"), (result.stdout ?? "") + (result.stderr ?? ""));
+          // An OOM elsewhere in the container does not imply a SIGKILL of the wrapper.
+          const note = oomKilled === true ? "OOMKilled=true\n" : "";
+          writeFileSync(join(trialDir, "container.log"), note + result.stdout + result.stderr);
           console.error(`trial:  ${label} — AWARIA infrastruktury (kod ${result.status}); szczegóły: ${trialDir}/container.log`);
         } else if (providerError) {
           failures++;
@@ -1041,6 +1074,7 @@ export async function attemptCommand(args: string[]): Promise<number> {
             resource_kill: resourceKill,
             stopped,
             attempts,
+            signal_kills: kills,
             execution,
             workspace_preserved: workspacePreserved,
           },

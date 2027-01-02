@@ -69,7 +69,8 @@ attempts/<zadanie>/<model-sanitized>/trial-<n>/
 ├── execution.json      # surowy status wykonania (agent_exit, timed_out, wall,
 │                       #   stopped_after_result — patrz „Harness, który nie schodzi")
 ├── workspace/          # stan /workspace po pracy agenta — POZA gitem (GB)
-├── signal.json         # tylko przy killu sygnałowym po retry (diagnostyka)
+├── signal.json         # końcowa awaria sygnałowa agenta lub kontenera
+│                       #   (oom_killed, cause, summary, hint, kills)
 ├── container.log       # tylko przy awarii infrastruktury — także awarii
 │                       #   harnessu po retry (pierwsza linia mówi, co zawiodło)
 ├── running.json        # TYLKO w trakcie wykonania — marker próby w toku (poza gitem)
@@ -110,9 +111,12 @@ opłacona nie ginie) i wykonuje próbę od nowa. Stan macierzy z dysku —
 zachowane / w toku / przeterminowane / ocenione — pokazuje
 `bench status`.
 
-W trakcie próby `bench attempt` dopisuje do markera `container` (nazwa
-kontenera próby — po nią sięga zatrzymanie i sprzątanie po crashu
-procesu) oraz `attempt` (numer podejścia przy retry).
+W trakcie próby `bench attempt` dopisuje do markera nazwę kontenera
+z unikalnym UUID (`container`), numer podejścia (`attempt`) oraz
+`kills` i `signal_kills` z poprzednich podejść. Zatrzymanie, inspekcja
+i sprzątanie po awarii procesu używają wyłącznie ID zapisanego przez
+silnik w `--cidfile` obok katalogu próby, poza montowaniem `/bench/out`.
+Gdy start nie utworzył kontenera, runner nie usuwa niczego po nazwie.
 
 ### Puls, zatrzymanie, ocena w toku (pliki przejściowe)
 
@@ -221,6 +225,21 @@ i nie jest częścią kontraktu próby.
   a różny `id` jako istotną zmianę środowiska. Brak pola = próba sprzed
   0.47.0. Pole jest addytywne — `format` pozostaje `1`; stempla ery nie
   zmienia.
+- **Kille sygnałem** (pole addytywne, `format` pozostaje `1`):
+  `attempt.json.signal_kills` zawiera wpisy `{attempt, agent_exit,
+  signal_name, oom_killed}` dla SIGKILL, również po udanym ponowieniu.
+  Inne sygnały, timeouty i zatrzymania na żądanie nie zwiększają
+  liczników. Starsze próby mogą nie mieć tego pola. Gdy ginie kontener
+  przed zapisem `execution.json`, wpis zawiera `agent_exit: null`
+  i dodatkowe `container_exit`. Taka awaria infrastruktury pozostaje
+  poza oceną i nie powoduje dodatkowego płatnego podejścia.
+  Runner przed usunięciem kontenera odczytuje `State.OOMKilled`.
+  Pole `oom_killed` przyjmuje `true`, jeśli silnik zgłosił OOM, `false`,
+  jeśli go nie zgłosił, lub `null`, jeśli odczyt się nie udał.
+  W `signal.json` odpowiadają im wartości `cause` dla SIGKILL
+  (`oom_reported`, `oom_not_reported`, `unknown`). Flaga dotyczy całego
+  kontenera. Do odróżnienia przekroczenia limitu próby od braku pamięci
+  maszyny silnika potrzebny jest log jądra.
 - **Atrybucja awarii**: `infra_failure`/`resource_kill`/`provider_error`
   w `attempt.json` wyłączają próbę z oceny zamiast wliczać zero do
   median; `bench evaluate` pomija je z warningiem. Awaria harnessu to też

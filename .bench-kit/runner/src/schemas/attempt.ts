@@ -49,6 +49,19 @@ export const ExecutionSchema = z.object({
   stopped_after_result: StoppedAfterResultSchema.nullable().optional(),
 });
 
+/**
+ * A SIGKILL observed in the agent or its container. A killed wrapper may
+ * have no agent exit. The engine flag alone does not identify a limit.
+ */
+export const SignalKillSchema = z.object({
+  attempt: z.number().int().positive(),
+  agent_exit: z.number().int().nullable(),
+  container_exit: z.number().int().nullable().optional(),
+  signal_name: z.literal("SIGKILL"),
+  oom_killed: z.boolean().nullable(),
+});
+export type SignalKill = z.infer<typeof SignalKillSchema>;
+
 export const AttemptSchema = z.object({
   /** Wersja formatu zachowanej próby (ATTEMPT_FORMAT.md). */
   format: z.number().int().positive(),
@@ -130,6 +143,11 @@ export const AttemptSchema = z.object({
   stopped: z.object({ reason: z.string(), requested_at: z.string(), by: z.string() }).nullable().optional(),
   /** Liczba podejść (retry przy awarii providera / kill'u sygnałem). */
   attempts: z.number().int().positive(),
+  /**
+   * Every SIGKILL of the agent or its container, including a failed first try.
+   * Older attempts can omit this field.
+   */
+  signal_kills: z.array(SignalKillSchema).optional(),
   execution: ExecutionSchema.nullable(),
   /**
    * false = kopia workspace/ po próbie nie powiodła się (pełny dysk) —

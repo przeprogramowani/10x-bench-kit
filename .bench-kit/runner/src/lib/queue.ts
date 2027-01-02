@@ -47,6 +47,12 @@ export interface JobResult {
 
 export interface Job {
   failure_kind?: string;
+  /** Agent and container SIGKILLs, including retries. */
+  kills?: number;
+  /** Of those, kills the engine flagged as container OOM (State.OOMKilled). */
+  oom_kills?: number;
+  /** Retries of this trial (attempts − 1): provider error, harness failure or a kill. */
+  retries?: number;
   idle_s?: number | null;
   timed_out?: boolean;
   wall_duration_s?: number;
@@ -288,6 +294,30 @@ export function phaseCounts(jobs: Pick<Job, "phase">[]): Record<JobPhase, number
   return counts;
 }
 
+/**
+ * Both attempt.json and running.json carry the same events. Older markers
+ * only had a kill count and the current attempt number.
+ */
+export function trialKillCounts(record: Record<string, unknown> | null): Pick<Job, "kills" | "oom_kills" | "retries"> {
+  if (!record) return {};
+  const list = Array.isArray(record.signal_kills)
+    ? record.signal_kills.filter(k => k?.signal_name === "SIGKILL") : null;
+  const kills = list ? list.length : typeof record.kills === "number" ? record.kills : 0;
+  const oom_kills = list ? list.filter(k => k.oom_killed === true).length : 0;
+  const attempts = typeof record.attempts === "number" ? record.attempts : typeof record.attempt === "number" ? record.attempt : 1;
+  return { kills, oom_kills, retries: Math.max(0, attempts - 1) };
+}
+
+/** `kill · retry` cell: "1 OOM · 1", "0 · 1"; empty when the trial was neither killed nor retried. */
+export function killRetryCell(job: Pick<Job, "kills" | "oom_kills" | "retries">): string {
+  const kills = job.kills ?? 0;
+  const retries = job.retries ?? 0;
+  if (!kills && !retries) return "";
+  const oom = job.oom_kills ?? 0;
+  const killPart = oom === 0 ? String(kills) : oom === kills ? `${kills} OOM` : `${kills} (${oom} OOM)`;
+  return `${killPart} · ${retries}`;
+}
+
 /** Krótka linia stanu biegu (status, `bench status`). */
 export function runSummaryLine(run: RunState): string {
   const c = phaseCounts(run.jobs);
@@ -344,5 +374,12 @@ export function runHealth(jobs: Job[]) {
   }
   const failures = jobs.filter(j => j.phase === "failed").length;
   if (failures) warnings.push(`${failures} awarii wykonania lub oceny`);
+  const killed = jobs.filter(j => (j.kills ?? 0) > 0);
+  if (killed.length) {
+    const kills = killed.reduce((n, j) => n + (j.kills ?? 0), 0);
+    const oom = killed.reduce((n, j) => n + (j.oom_kills ?? 0), 0);
+    warnings.push(`${kills} × SIGKILL. Liczba prób z SIGKILL (łącznie z ponowionymi) wynosi ${killed.length}.` +
+      (oom ? ` ${oom} × OOMKilled=true. Sprawdź log jądra i pamięć maszyny silnika (bench doctor). Przy powtarzającym się OOM sprawdź też wersję harnessu.` : ""));
+  }
   return { status: warnings.length ? "review" : jobs.every(j => j.phase === "done" && j.result) ? "complete" : "incomplete", timeouts: timeouts.length, warnings };
 }

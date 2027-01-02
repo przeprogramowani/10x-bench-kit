@@ -16,6 +16,7 @@ import { billingFields, type BillingType } from "./billing.ts";
  * biegu; po crashu zostają i są rozpoznawane jako martwe (PID/czas).
  */
 import { existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { costPolicy, finalizeCost, type ResolvedPrice, type Tokens } from "./pricing.ts";
@@ -81,9 +82,10 @@ export function writeJsonAtomic(path: string, data: unknown): void {
   renameSync(`${path}.tmp`, path);
 }
 
-/** Nazwa kontenera próby — przez nią runner zatrzymuje agenta i sprząta po crashu. */
+/** Keep the random suffix even if two long or sanitized names share a prefix. */
 export function containerName(task: string, model: string, trial: number, attempt: number, pid: number = process.pid): string {
-  return `bench-${sanitize(task)}-${sanitize(model)}-t${trial}-a${attempt}-${pid}`.slice(0, 200);
+  const suffix = `-t${trial}-a${attempt}-${pid}-${randomUUID()}`;
+  return `bench-${sanitize(task)}-${sanitize(model)}`.slice(0, 200 - suffix.length) + suffix;
 }
 
 /** Argumenty silnika: SIGINT do `timeout` agenta (PID z /bench/agent.pid, trial.sh). */
