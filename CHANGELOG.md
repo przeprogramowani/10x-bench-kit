@@ -6,6 +6,23 @@ porównywalności wyników — dashboard nie miesza wyników sprzed i po takim
 release. Zmiany łamiące schemat `task.yaml` lub `bench.config.yaml` zawsze
 są `[scoring-breaking]` i wymagają noty migracyjnej.
 
+## 0.49.0 — 2027-01-02
+
+**Diagnostyka pamięci i ponowień prób.** Neutralny. Bez zmian w regułach
+oceny, stemplach ery, domyślnym limicie pamięci ani liczbie płatnych
+podejść. Starsze próby pozostają czytelne.
+
+- Runner zatrzymuje i usuwa kontenery prób po ID zapisanym przez silnik.
+  Konflikt nazw przy starcie nie przerywa innej próby.
+- `bench run status` pokazuje SIGKILL i ponowienia, również w trakcie
+  ponowienia. `attempt.json` zyskuje opcjonalne `signal_kills` (format 1).
+  Runner zachowuje informację o OOM również po śmierci kontenera przed
+  zapisem `execution.json`. Sama flaga silnika nie rozstrzyga, czy zabrakło
+  pamięci całej maszynie, czy kontener przekroczył limit.
+- `bench doctor` porównuje `defaults.parallel × resources.memory_mb`
+  z pamięcią silnika i uwzględnia próby czekające na ocenę. Gdy limit jednej
+  próby przekracza pamięć maszyny, wskazuje potrzebę zmiany pamięci lub limitu.
+
 ## 0.48.0 — 2026-12-14
 
 **bench-analysis: widok dla zarządu jako domyślny produkt.** Neutralny:
